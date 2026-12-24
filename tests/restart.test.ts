@@ -1,27 +1,35 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual as same } from "node:util";
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { gzipSync } from "node:zlib";
 
 import {
   computePlanDigest,
+  openLocalWorkerStore,
   rollbackRestart,
   runRestartOnce,
   validatePlan,
+  WorkerStoreError,
   type ActivitySnapshot,
   type ApprovalBinding,
   type Attempt,
+  type ClaimOutcome,
   type Confirmation,
   type CreatedFile,
   type ExecutionPlan,
   type JournalRecord,
   type JournalState,
+  type LocalWorkerStore,
   type RestartPorts,
   type ResumeReceipt,
   type TaskObservation,
+  type Withdrawal,
+  type WorkerEvidence,
+  type WorkerJournal,
 } from "../scripts/restart-core";
 
 const plan: ExecutionPlan = {
@@ -77,24 +85,30 @@ const confirmation: Confirmation = {
 
 // In-memory model only. This store, including independent service evidence,
 // outlives each disposable worker and caller. It is NOT durable storage.
-class Store {
-  row: JournalRecord = structuredClone({ version: 0, owner, approval, state: { phase: "ready" } });
-  held = { ...owner };
-  pendingRevert = true;
+class World {
   slot: CreatedFile | null = null;
   delivered: ResumeReceipt | null = null;
   observed: TaskObservation | null = null;
   confirmed = false;
+  restarted: ClaimOutcome = "not-done";
+  revoked: ClaimOutcome = "not-done";
   activity: ActivitySnapshot = idle;
   now = 1;
   calls: string[] = [];
   effects: string[] = [];
+  acts: string[] = [];
   hook: (event: string) => void = () => {};
 
   event(name: string) {
     this.calls.push(name);
     this.hook(name);
   }
+}
+
+class Store extends World {
+  row: JournalRecord = structuredClone({ version: 0, owner, approval, state: { phase: "ready" } });
+  held = { ...owner };
+  pendingRevert = true;
 
   current(expected: JournalRecord) {
     return same(this.row, expected) && same(this.held, this.row.owner) &&
@@ -120,7 +134,7 @@ class Store {
       case "installed":
         successor = next.phase === "pending"
           ? { phase: "pending", file, attempt: id }
-          : { phase: "reverting", proof: s };
+          : { phase: "reverting", proof: s, claim: "remove" };
         break;
       case "pending":
         if (!this.delivered || !same(this.delivered, receipt)) return false;
@@ -129,15 +143,20 @@ class Store {
       case "accepted":
       case "observed":
         if (s.phase === "observed" && s.observation.kind !== "running") {
-          successor = { phase: "reverting", proof: s };
+          successor = { phase: "reverting", proof: s, claim: "remove" };
           break;
         }
         if (!this.observed || !same(this.observed, signal(this.observed.kind, version))) return false;
         successor = { phase: "observed", file, receipt, observation: this.observed };
         break;
       case "reverting":
-        if (!this.confirmed || this.slot !== null) return false;
-        successor = { phase: "recovered", proof: s.proof };
+        if (this.slot !== null) return false;
+        if (s.claim === "remove") successor = { ...s, claim: "restart" };
+        else if (s.claim === "restart") successor = { ...s, claim: "revoke" };
+        else {
+          if (!this.confirmed) return false;
+          successor = { phase: "recovered", proof: s.proof };
+        }
         break;
       default:
         return false;
@@ -149,10 +168,27 @@ class Store {
   }
 }
 
-function worker(db: Store): RestartPorts {
+function memoryJournal(db: Store): WorkerJournal {
+  return {
+    async read(key) {
+      db.event(`read:${db.row.state.phase}`);
+      if (key !== db.row.approval.executionID) return null;
+      return structuredClone({ record: db.row, held: db.held, pendingRevert: db.pendingRevert });
+    },
+    isCurrent: expected => db.current(expected),
+    async compareAndSet(expected, next) {
+      db.event(`cas:${next.phase}`);
+      const committed = db.commit(expected, next);
+      if (committed) db.event(`committed:${next.phase}`);
+      return committed;
+    },
+  };
+}
+
+function fenced(db: World, journal: WorkerJournal): RestartPorts {
   const effect = (name: string, scope: { plan: ExecutionPlan; record: JournalRecord }) => {
     db.effects.push(name);
-    if (!same(scope.plan, plan) || !db.current(scope.record) || !same(db.activity, idle) ||
+    if (!same(scope.plan, plan) || !journal.isCurrent(scope.record) || !same(db.activity, idle) ||
         !Object.isFrozen(scope.plan) || !Object.isFrozen(scope.plan.effects)) throw Error("unsafe effect");
     db.event(name);
   };
@@ -162,20 +198,7 @@ function worker(db: Store): RestartPorts {
       sleepMs: async ms => { db.now += ms; db.event("sleep"); },
     },
     activity: { check: async () => { db.event("activity"); return db.activity; } },
-    journal: {
-      async read(key) {
-        db.event(`read:${db.row.state.phase}`);
-        if (key !== db.row.approval.executionID) return null;
-        return structuredClone({ record: db.row, held: db.held, pendingRevert: db.pendingRevert });
-      },
-      isCurrent: expected => db.current(expected),
-      async compareAndSet(expected, next) {
-        db.event(`cas:${next.phase}`);
-        const committed = db.commit(expected, next);
-        if (committed) db.event(`committed:${next.phase}`);
-        return committed;
-      },
-    },
+    journal,
     files: {
       async inspectTarget() {
         db.event("inspect");
@@ -195,12 +218,14 @@ function worker(db: Store): RestartPorts {
         effect("remove", scope);
         if (!same(db.slot, expected) || !same(expected, file)) return { kind: "changed" };
         db.slot = null;
+        db.acts.push("remove");
         return { kind: "removed" };
       },
     },
     restart: {
       async restartTarget(scope, phase) {
         effect(`restart:${phase}`, scope);
+        if (phase === "rollback") { db.restarted = "done"; db.acts.push("restart:rollback"); }
         return { kind: "ok" };
       },
     },
@@ -221,19 +246,21 @@ function worker(db: Store): RestartPorts {
     resume: {
       async resumeOnce(scope, attempt) {
         effect("resume", scope);
-        if (db.row.state.phase !== "pending" || !same(attempt, id) || db.delivered) throw Error("dispatch");
+        if (scope.record.state.phase !== "pending" || !same(attempt, id) || db.delivered) throw Error("dispatch");
         db.delivered = structuredClone(receipt);
         return structuredClone(db.delivered);
       },
-      async observeTask() {
+      async observeTask(scope) {
         db.event("observe");
-        db.observed = signal("completed", db.row.version);
+        db.observed = signal("completed", scope.record.version);
         return structuredClone(db.observed);
       },
     },
     trust: {
       async revokeAndConfirm(scope) {
         effect("revoke", scope);
+        db.revoked = "done";
+        db.acts.push("revoke");
         return { kind: "revoked-confirmed" };
       },
     },
@@ -245,6 +272,108 @@ function worker(db: Store): RestartPorts {
       },
     },
   };
+}
+
+function worker(db: Store): RestartPorts {
+  return fenced(db, memoryJournal(db));
+}
+
+function evidence(db: World): WorkerEvidence {
+  return {
+    async inspectTarget() {
+      return db.slot ? { kind: "exists" } : { kind: "absent", nonLink: true, path: file.createdPath };
+    },
+    async inspectCreated() {
+      return db.slot ? { ...db.slot } : { kind: "missing" };
+    },
+    async delivery() {
+      return db.delivered ? structuredClone(db.delivered) : null;
+    },
+    async observation() {
+      return db.observed ? structuredClone(db.observed) : null;
+    },
+    async claim(claim) {
+      return claim === "restart" ? db.restarted : db.revoked;
+    },
+    async baseline() {
+      return db.confirmed ? { ...confirmation } : null;
+    },
+    now: () => db.now,
+  };
+}
+
+function resumable(db: Store): WorkerJournal {
+  return {
+    ...memoryJournal(db),
+    async verifiedClaim(expected) {
+      const state = db.row.state;
+      if (state.phase !== "reverting" || !same(db.row, expected)) return "unknown";
+      const claim: Withdrawal = state.claim;
+      if (claim === "remove") {
+        return db.slot === null ? "done" : same(db.slot, file) ? "not-done" : "unknown";
+      }
+      return claim === "restart" ? db.restarted : db.revoked;
+    },
+  };
+}
+
+type CrashPoint = readonly ["claim" | "effect" | "recovered",
+  "remove" | "restart" | "revoke" | null, "before" | "after"];
+
+function crashing(db: World, ports: RestartPorts, [at, which, when]: CrashPoint): RestartPorts {
+  const copy: RestartPorts = {
+    ...ports,
+    journal: { ...ports.journal },
+    files: { ...ports.files },
+    restart: { ...ports.restart },
+    trust: { ...ports.trust },
+  };
+  if (at === "effect") {
+    const name = which === "remove" ? "remove" : which === "restart" ? "restart:rollback" : "revoke";
+    if (when === "before") {
+      db.hook = event => { if (event === name) throw Error("lost worker"); };
+      return copy;
+    }
+    if (which === "remove") {
+      const original = copy.files.removeCreated;
+      copy.files.removeCreated = async (scope, expected) => {
+        await original(scope, expected);
+        throw Error("lost worker");
+      };
+    } else if (which === "restart") {
+      const original = copy.restart.restartTarget;
+      copy.restart.restartTarget = async (scope, phase) => {
+        const result = await original(scope, phase);
+        if (phase === "rollback") throw Error("lost worker");
+        return result;
+      };
+    } else {
+      const original = copy.trust.revokeAndConfirm;
+      copy.trust.revokeAndConfirm = async scope => {
+        await original(scope);
+        throw Error("lost worker");
+      };
+    }
+    return copy;
+  }
+  const original = copy.journal.compareAndSet;
+  copy.journal.compareAndSet = async (expected, next) => {
+    const hit = at === "recovered"
+      ? next.phase === "recovered"
+      : next.phase === "reverting" && next.claim === which;
+    if (!hit) return original(expected, next);
+    if (when === "before") throw Error("lost worker");
+    await original(expected, next);
+    throw Error("lost worker");
+  };
+  return copy;
+}
+
+function setOutcome(world: World, which: Withdrawal, outcome: ClaimOutcome) {
+  if (which === "remove") {
+    world.slot = outcome === "done" ? null : outcome === "not-done" ? { ...file } : { ...file, fileID: "foreign" };
+  } else if (which === "restart") world.restarted = outcome;
+  else world.revoked = outcome;
 }
 
 const run = (db: Store, ports = worker(db)) =>
@@ -279,7 +408,7 @@ describe("worker-owned restart protocol", () => {
     expect(db.effects).toEqual([...submitted, ...reversed]);
     expect(db.calls.indexOf("committed:pending")).toBeLessThan(db.calls.indexOf("resume"));
     expect(db.calls.indexOf("confirm")).toBeLessThan(db.calls.indexOf("committed:recovered"));
-    expect(db.row).toMatchObject({ version: 9, state: { phase: "recovered" } });
+    expect(db.row).toMatchObject({ version: 11, state: { phase: "recovered" } });
     expect(await run(db)).toMatchObject({ ...blocked, code: "DUPLICATE_EXECUTION" });
     expect(await rollback(db)).toMatchObject(blocked);
     expect(db.effects).toEqual([...submitted, ...reversed]);
@@ -607,6 +736,107 @@ describe("exclusive config and recovery", () => {
   });
 });
 
+describe("interrupted withdrawal", () => {
+  const resume = (db: Store) => rollbackRestart(plan, executionID, fenced(db, resumable(db)));
+
+  test("each withdrawal effect happens at most once across a crash and its resume", async () => {
+    const points: CrashPoint[] = [
+      ["claim", "remove", "after"],
+      ["effect", "remove", "before"],
+      ["effect", "remove", "after"],
+      ["claim", "restart", "after"],
+      ["effect", "restart", "before"],
+      ["effect", "restart", "after"],
+      ["claim", "revoke", "after"],
+      ["effect", "revoke", "before"],
+      ["effect", "revoke", "after"],
+    ];
+    for (const point of points) {
+      const db = await crashAfter("installed");
+      expect(await rollbackRestart(plan, executionID, crashing(db, worker(db), point)))
+        .toMatchObject(blocked);
+      db.hook = () => {};
+      expect(db.row.state).toMatchObject({ phase: "reverting", claim: point[1] });
+      expect(await resume(db)).toMatchObject({ status: "rolled-back", recovered: true });
+      expect(db.acts).toEqual(reversed);
+      expect(db.row).toMatchObject({ version: 6, state: { phase: "recovered" } });
+    }
+    const db = await crashAfter("installed");
+    expect(await rollbackRestart(plan, executionID, crashing(db, worker(db), ["recovered", null, "after"])))
+      .toMatchObject(blocked);
+    db.hook = () => {};
+    expect(db.row).toMatchObject({ version: 6, state: { phase: "recovered" } });
+    expect(db.acts).toEqual(reversed);
+    expect(await resume(db)).toMatchObject({ ...blocked, code: "ROLLBACK_FAILED" });
+    expect(db.acts).toEqual(reversed);
+  });
+
+  test("an unknown outcome stops without effects and resumes once evidence resolves", async () => {
+    for (const which of ["remove", "restart", "revoke"] as Withdrawal[]) {
+      for (const resolve of ["done", "not-done"] as ClaimOutcome[]) {
+        const db = await crashAfter("installed");
+        expect(await rollbackRestart(plan, executionID, crashing(db, worker(db), ["claim", which, "after"])))
+          .toMatchObject(blocked);
+        db.hook = () => {};
+        const acts = [...db.acts];
+        const prior = structuredClone(db.row);
+        setOutcome(db, which, "unknown");
+        expect(await resume(db)).toMatchObject({ ...blocked, code: "ROLLBACK_FAILED" });
+        expect(db.acts).toEqual(acts);
+        expect(db.row).toEqual(prior);
+        setOutcome(db, which, resolve);
+        expect(await resume(db)).toMatchObject({ status: "rolled-back", recovered: true });
+        const expected = resolve === "not-done"
+          ? [...reversed]
+          : which === "remove"
+            ? ["restart:rollback", "revoke"]
+            : which === "restart"
+              ? ["remove", "revoke"]
+              : ["remove", "restart:rollback"];
+        expect(db.acts).toEqual(expected);
+        expect(db.row).toMatchObject({ version: 6, state: { phase: "recovered" } });
+      }
+    }
+  });
+
+  test("a claim reported done is never repeated; absence is re-established first", async () => {
+    const db = await crashAfter("installed");
+    expect(await rollbackRestart(plan, executionID, crashing(db, worker(db), ["effect", "remove", "before"])))
+      .toMatchObject(blocked);
+    db.hook = () => {};
+    const ports = fenced(db, { ...memoryJournal(db), verifiedClaim: async () => "done" as ClaimOutcome });
+    expect(await rollbackRestart(plan, executionID, ports))
+      .toMatchObject({ ...blocked, code: "ROLLBACK_FAILED" });
+    expect(db.acts).toEqual([]);
+    expect(db.slot).toEqual(file);
+    expect(db.row.state).toEqual({ phase: "reverting", proof: { phase: "installed", file }, claim: "remove" });
+  });
+
+  test("a resumed withdrawal is still fenced by activity, the lease and the window", async () => {
+    const db = await crashAfter("installed");
+    expect(await rollbackRestart(plan, executionID, crashing(db, worker(db), ["claim", "restart", "after"])))
+      .toMatchObject(blocked);
+    db.hook = () => {};
+    const acts = [...db.acts];
+    db.activity = busy;
+    expect(await resume(db)).toMatchObject({ ...blocked, code: "ROLLBACK_BLOCKED_ACTIVITY" });
+    db.activity = idle;
+    db.held.lockRef = "other";
+    expect(await resume(db)).toMatchObject({ ...blocked, code: "RECOVERY_NOT_READY" });
+    db.held.lockRef = owner.lockRef;
+    db.pendingRevert = false;
+    expect(await resume(db)).toMatchObject({ ...blocked, code: "RECOVERY_NOT_READY" });
+    db.pendingRevert = true;
+    db.now = 21;
+    expect(await resume(db)).toMatchObject({ ...blocked, code: "ROLLBACK_WINDOW_EXPIRED" });
+    expect(db.acts).toEqual(acts);
+    expect(db.row.state).toMatchObject({ phase: "reverting", claim: "restart" });
+    db.now = 1;
+    expect(await resume(db)).toMatchObject({ status: "rolled-back", recovered: true });
+    expect(db.acts).toEqual(reversed);
+  });
+});
+
 describe("last-await guards and windows", () => {
   for (const activity of [busy, { target: "unknown", otherActive: false }, { target: "idle", otherActive: true },
     { target: "idle", otherActive: "unknown" }, {}] as ActivitySnapshot[]) {
@@ -843,5 +1073,725 @@ describe("restart CLI: offline preview only", () => {
     const { code, stderr } = await runCli(args);
     expect(code).toBe(1);
     expect(stderr).toContain("recoveryDeadline-not-after-taskDeadline");
+  });
+});
+
+describe("durable local worker store", () => {
+  const identity = { workerRef: "worker-1", lockRef: "lock-1" };
+  const recordRef = "record-1";
+  const location = (dir: string) => path.join(dir, "journal.db");
+  const dirOf = () => mkdtempSync(path.join(tmpdir(), "trophilot-restart-worker-"));
+
+  function open(dir: string, world: World,
+      extra: { journalID?: string; create?: boolean; owner?: { workerRef: string; lockRef: string } } = {}) {
+    return openLocalWorkerStore({
+      path: location(dir),
+      evidence: evidence(world),
+      owner: extra.owner ?? identity,
+      ...(extra.journalID !== undefined ? { journalID: extra.journalID } : {}),
+      ...(extra.create !== undefined ? { create: extra.create } : {}),
+    });
+  }
+
+  const fresh = (dir: string, world: World) => open(dir, world, { create: true });
+
+  async function sealed(dir: string, world: World, grant: ApprovalBinding = approval) {
+    const store = fresh(dir, world);
+    expect(store.acquire()).toBe(true);
+    const ready = await store.provision({ plan, approval: grant, recordRef });
+    expect(ready).toMatchObject({
+      version: 0, state: { phase: "ready" }, owner: { ...identity, recordRef }, approval: grant,
+    });
+    return { store, ready: ready! };
+  }
+
+  async function reopen(dir: string, world: World, journalID: string) {
+    const store = open(dir, world, { journalID });
+    expect(store.acquire()).toBe(true);
+    return { store, ports: fenced(world, store.journal) };
+  }
+
+  const row = async (store: LocalWorkerStore) => (await store.journal.read(executionID))!.record;
+
+  async function installed(store: LocalWorkerStore, world: World, ready: JournalRecord) {
+    expect(await store.journal.compareAndSet(ready, { phase: "installing" })).toBe(true);
+    world.slot = { ...file };
+    expect(await store.journal.compareAndSet(await row(store), { phase: "installed", file })).toBe(true);
+    return row(store);
+  }
+
+  function reason(fn: () => unknown) {
+    try {
+      fn();
+    } catch (error) {
+      expect(error).toBeInstanceOf(WorkerStoreError);
+      return (error as WorkerStoreError).reason;
+    }
+    throw Error("expected a WorkerStoreError");
+  }
+
+  async function stdoutLine(stream: ReadableStream<Uint8Array>, timeoutMs: number): Promise<string> {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    const deadline = Date.now() + timeoutMs;
+    try {
+      while (!text.includes("\n")) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw Error("child did not report its lease");
+        const chunk = await Promise.race([
+          reader.read(),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(Error("child did not report its lease")), remaining)),
+        ]);
+        if (chunk.done) break;
+        text += decoder.decode(chunk.value, { stream: true });
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return text.split("\n")[0]!;
+  }
+
+  test("a full run is durable, replay-proof and keeps its audit history", async () => {
+    const dir = dirOf();
+    const world = new World();
+    const { store } = await sealed(dir, world);
+    const journalID = store.journalID;
+    expect(store.generation).toBe(1);
+    const result = await runRestartOnce(plan, approval, fenced(world, store.journal),
+      { pollIntervalMs: 1, maxPolls: 10 });
+    expect(result).toMatchObject({
+      status: "succeeded", recovered: true, rolledBack: true, executionID, planDigest,
+    });
+    expect(world.effects).toEqual([...submitted, ...reversed]);
+    expect(await row(store)).toMatchObject({ version: 9, state: { phase: "recovered" } });
+    const revisions = store.history(executionID);
+    expect(revisions.map(r => r.version)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    expect(revisions[4]!.evidence).toEqual(receipt);
+    expect(revisions[7]!.evidence).toBe("absent");
+    expect(revisions[8]!.evidence).toBe("restart-done");
+    expect(revisions[9]!.evidence).toEqual(confirmation);
+    store.close();
+
+    const { store: again } = await reopen(dir, world, journalID);
+    expect(again.generation).toBe(2);
+    expect(await again.journal.read(executionID)).toMatchObject({
+      record: { version: 9 }, held: owner, pendingRevert: false,
+    });
+    expect(await runRestartOnce(plan, approval, fenced(world, again.journal),
+      { pollIntervalMs: 1, maxPolls: 10 })).toMatchObject({ ...blocked, code: "DUPLICATE_EXECUTION" });
+    expect(await rollbackRestart(plan, executionID, fenced(world, again.journal))).toMatchObject(blocked);
+    again.release();
+    again.release();
+    expect(again.acquire()).toBe(true);
+    expect(again.generation).toBe(3);
+    expect(again.acquire()).toBe(true);
+    expect(again.generation).toBe(3);
+    again.close();
+  });
+
+  test("the lease excludes other instances and foreign identities", async () => {
+    const dir = dirOf();
+    const world = new World();
+    const { store, ready } = await sealed(dir, world);
+    const other = open(dir, new World());
+    expect(other.acquire()).toBe(false);
+    expect(other.held).toBe(false);
+    expect(other.generation).toBeNull();
+    const snapshot = await other.journal.read(executionID);
+    expect(snapshot!.record).toMatchObject({ version: 0, state: { phase: "ready" } });
+    expect(snapshot!.held).toEqual({ workerRef: "unheld", lockRef: "unheld", recordRef: "unheld" });
+    expect(snapshot!.pendingRevert).toBe(true);
+    expect(other.journal.isCurrent(ready)).toBe(false);
+    expect(await other.journal.compareAndSet(ready, { phase: "installing" })).toBe(false);
+    const foreign = {
+      ...approval, executionID: "exec-other",
+      rollback: { ...approval.rollback, executionID: "exec-other" },
+    };
+    expect(await other.provision({ plan, approval: foreign, recordRef: "record-2" })).toBeNull();
+    expect(await other.reconcile(executionID)).toEqual({ kind: "refused", reason: "not-held" });
+    expect(await other.journal.verifiedClaim?.(ready)).toBe("unknown");
+    store.close();
+
+    const stranger = open(dir, new World(), {
+      owner: { workerRef: "worker-2", lockRef: "lock-2" },
+    });
+    expect(stranger.acquire()).toBe(true);
+    const seen = await stranger.journal.read(executionID);
+    expect(seen!.held).toEqual({ workerRef: "unheld", lockRef: "unheld", recordRef: "unheld" });
+    expect(await stranger.journal.compareAndSet(ready, { phase: "installing" })).toBe(false);
+    expect(await stranger.reconcile(executionID)).toEqual({ kind: "refused", reason: "not-held" });
+    stranger.close();
+
+    expect(other.acquire()).toBe(true);
+    expect(await other.reconcile(executionID)).toMatchObject({
+      kind: "settled", record: { version: 0, state: { phase: "ready" } },
+    });
+    other.close();
+  });
+
+  test("provision seals plan and grants, requires an absent baseline and never recreates", async () => {
+    const dir = dirOf();
+    const world = new World();
+    world.slot = { ...file };
+    const store = fresh(dir, world);
+    expect(store.acquire()).toBe(true);
+    expect(await store.provision({ plan, approval, recordRef })).toBeNull();
+    expect(await store.journal.read(executionID)).toBeNull();
+    world.slot = null;
+    world.now = 9;
+    expect(await store.provision({ plan, approval, recordRef })).toBeNull();
+    world.now = 21;
+    expect(await store.provision({ plan, approval, recordRef })).toBeNull();
+    world.now = NaN;
+    expect(await store.provision({ plan, approval, recordRef })).toBeNull();
+    world.now = 8;
+    const ready = await store.provision({ plan, approval, recordRef });
+    expect(ready).toMatchObject({
+      version: 0, state: { phase: "ready" }, owner: { ...identity, recordRef }, approval,
+    });
+    expect(await store.provision({ plan, approval, recordRef: "record-2" })).toBeNull();
+    const foreign = {
+      ...approval, executionID: "exec-other",
+      rollback: { ...approval.rollback, executionID: "exec-other" },
+    };
+    expect(await store.provision({ plan, approval: foreign, recordRef })).toBeNull();
+    store.close();
+
+    for (const input of [
+      { plan: { ...plan, sessionID: "" } as ExecutionPlan, approval, recordRef },
+      { plan, approval: { ...approval, planDigest: "e".repeat(64) }, recordRef },
+      { plan, approval, recordRef: "" },
+      { plan, approval, recordRef: "unheld" },
+    ]) {
+      const invalidDir = dirOf();
+      const invalidStore = fresh(invalidDir, new World());
+      expect(invalidStore.acquire()).toBe(true);
+      await expect(invalidStore.provision(input))
+        .rejects.toMatchObject({ name: "WorkerStoreError", reason: "invalid-input" });
+      invalidStore.close();
+    }
+  });
+
+  test("provision revalidates every window at commit time, not before the evidence await", async () => {
+    async function advancingProvision(advanceTo: number, grant: ApprovalBinding = approval) {
+      const dir = dirOf();
+      const world = new World();
+      const advancing: WorkerEvidence = {
+        ...evidence(world),
+        async inspectTarget() {
+          world.now = advanceTo;
+          return { kind: "absent", nonLink: true, path: file.createdPath };
+        },
+      };
+      const store = openLocalWorkerStore({
+        path: location(dir), evidence: advancing, owner: identity, create: true,
+      });
+      expect(store.acquire()).toBe(true);
+      const ready = await store.provision({ plan, approval: grant, recordRef });
+      return { store, ready };
+    }
+
+    // Inside every window at commit time: sealed, and the audit row carries
+    // the commit-time clock (8), not the pre-await clock (1).
+    const early = await advancingProvision(8);
+    expect(early.ready).toMatchObject({ version: 0, state: { phase: "ready" } });
+    expect(early.store.history(executionID)).toMatchObject([{ version: 0, atMs: 8 }]);
+    early.store.close();
+
+    // Deploy expiry is exclusive, recovery/rollback expiry are long past:
+    // nothing is sealed, the execution ID is not consumed, no history exists.
+    for (const t of [9, 25]) {
+      const expired = await advancingProvision(t);
+      expect(expired.ready).toBeNull();
+      expect(await expired.store.journal.read(executionID)).toBeNull();
+      expect(expired.store.history(executionID)).toEqual([]);
+      expired.store.close();
+    }
+
+    // Recovery deadline is inclusive at commit time; one past it refuses.
+    const lateGrant = {
+      ...approval, expiresAtMs: 30, rollback: { ...approval.rollback, expiresAtMs: 31 },
+    };
+    const atDeadline = await advancingProvision(20, lateGrant);
+    expect(atDeadline.ready).toMatchObject({ version: 0, state: { phase: "ready" } });
+    expect(atDeadline.store.history(executionID)).toMatchObject([{ version: 0, atMs: 20 }]);
+    atDeadline.store.close();
+    const pastDeadline = await advancingProvision(21, lateGrant);
+    expect(pastDeadline.ready).toBeNull();
+    expect(await pastDeadline.store.journal.read(executionID)).toBeNull();
+    expect(pastDeadline.store.history(executionID)).toEqual([]);
+    pastDeadline.store.close();
+  });
+
+  test("opening refuses identity, existence and input faults fail-closed", () => {
+    const dir = dirOf();
+    const world = new World();
+    const store = fresh(dir, world);
+    const journalID = store.journalID;
+    store.close();
+    expect(reason(() => open(dir, world, { journalID: "0".repeat(32) }))).toBe("journal-identity");
+    open(dir, world).close();
+    expect(reason(() => open(dirOf(), world))).toBe("journal-missing");
+    expect(reason(() => open(dir, world, { create: true }))).toBe("journal-exists");
+    expect(reason(() => open(dirOf(), world, { create: true, journalID: "a".repeat(32) })))
+      .toBe("invalid-input");
+    expect(reason(() => openLocalWorkerStore({
+      path: "relative.db", evidence: evidence(world), owner: identity,
+    }))).toBe("invalid-input");
+    expect(reason(() => openLocalWorkerStore({
+      path: location(dir), evidence: evidence(world),
+      owner: { workerRef: "unheld", lockRef: "lock-1" },
+    }))).toBe("invalid-input");
+    const garbageDir = dirOf();
+    writeFileSync(location(garbageDir), "garbage");
+    expect(reason(() => open(garbageDir, world))).toBe("journal-corrupt");
+  });
+
+  test("compare-and-set admits only the one evidence-backed successor", async () => {
+    const dir = dirOf();
+    const world = new World();
+    const { store, ready } = await sealed(dir, world);
+    const cas = (expected: JournalRecord, next: JournalState) =>
+      store.journal.compareAndSet(expected, next);
+    expect(await cas(ready, { phase: "installed", file })).toBe(false);
+    expect(await cas(ready, { phase: "pending", file, attempt: id })).toBe(false);
+    expect(await cas(ready, { phase: "reverting", proof: { phase: "installed", file }, claim: "remove" }))
+      .toBe(false);
+    expect(await cas({ ...ready, version: 1 }, { phase: "installing" })).toBe(false);
+    expect(await cas({ ...ready, owner: { ...owner, workerRef: "worker-2" } }, { phase: "installing" }))
+      .toBe(false);
+    expect(await cas({ ...ready, approval: { ...approval, approvalRef: "other" } }, { phase: "installing" }))
+      .toBe(false);
+    expect(await cas({ ...ready, extra: 1 } as unknown as JournalRecord, { phase: "installing" })).toBe(false);
+    expect(await cas(null as unknown as JournalRecord, { phase: "installing" })).toBe(false);
+
+    expect(await cas(ready, { phase: "installing" })).toBe(true);
+    let current = await row(store);
+    expect(await cas(current, { phase: "installed", file })).toBe(false);
+    world.slot = { ...file, fileID: "foreign" };
+    expect(await cas(current, { phase: "installed", file })).toBe(false);
+    world.slot = { ...file };
+    expect(await cas(current, { phase: "installed", file: { ...file, fileID: "foreign" } })).toBe(false);
+    expect(await cas(current, { phase: "installed", file })).toBe(true);
+    current = await row(store);
+
+    expect(await cas(current, {
+      phase: "pending", file, attempt: { ...id, attemptID: `${operationID}:9` },
+    })).toBe(false);
+    expect(await cas(current, {
+      phase: "pending", file: { ...file, fileID: "foreign" }, attempt: id,
+    })).toBe(false);
+    expect(await cas(current, { phase: "pending", file, attempt: id })).toBe(true);
+    current = await row(store);
+
+    expect(await cas(current, { phase: "accepted", file, receipt })).toBe(false);
+    world.delivered = { ...receipt, attempt: { ...id, attemptID: `${operationID}:9` } };
+    expect(await cas(current, { phase: "accepted", file, receipt })).toBe(false);
+    world.delivered = structuredClone(receipt);
+    expect(await cas(current, { phase: "accepted", file, receipt: { ...receipt, resumeRef: "other" } }))
+      .toBe(false);
+    expect(await cas(current, { phase: "accepted", file, receipt })).toBe(true);
+    current = await row(store);
+
+    expect(await cas(current, {
+      phase: "observed", file, receipt, observation: signal("running", 4),
+    })).toBe(false);
+    world.observed = signal("running", 3);
+    expect(await cas(current, {
+      phase: "observed", file, receipt, observation: world.observed,
+    })).toBe(false);
+    world.observed = { ...signal("running", 4), resumeRef: "other" };
+    expect(await cas(current, {
+      phase: "observed", file, receipt, observation: world.observed,
+    })).toBe(false);
+    world.observed = { ...signal("running", 4), attempt: { ...id, attemptID: `${operationID}:9` } };
+    expect(await cas(current, {
+      phase: "observed", file, receipt, observation: world.observed,
+    })).toBe(false);
+    world.observed = signal("running", 4);
+    expect(await cas(current, {
+      phase: "observed", file, receipt, observation: world.observed,
+    })).toBe(true);
+    current = await row(store);
+
+    expect(await cas(current, {
+      phase: "reverting",
+      proof: { phase: "observed", file, receipt, observation: signal("running", 4) },
+      claim: "remove",
+    })).toBe(false);
+    world.observed = signal("completed", 5);
+    expect(await cas(current, {
+      phase: "observed", file, receipt, observation: world.observed,
+    })).toBe(true);
+    current = await row(store);
+    expect(await cas(current, {
+      phase: "observed", file, receipt, observation: signal("completed", 6),
+    })).toBe(false);
+    expect(await cas(current, {
+      phase: "reverting",
+      proof: { phase: "observed", file, receipt, observation: signal("completed", 5) },
+      claim: "remove",
+    })).toBe(true);
+    current = await row(store);
+
+    expect(await cas(current, {
+      phase: "reverting", proof: { phase: "observed", file, receipt, observation: signal("completed", 5) }, claim: "restart",
+    })).toBe(false);
+    world.slot = null;
+    expect(await cas(current, {
+      phase: "reverting", proof: { phase: "observed", file, receipt, observation: signal("completed", 5) }, claim: "restart",
+    })).toBe(true);
+    current = await row(store);
+    expect(await cas(current, {
+      phase: "reverting", proof: { phase: "observed", file, receipt, observation: signal("completed", 5) }, claim: "revoke",
+    })).toBe(false);
+    world.restarted = "done";
+    expect(await cas(current, {
+      phase: "reverting", proof: { phase: "observed", file, receipt, observation: signal("completed", 5) }, claim: "revoke",
+    })).toBe(true);
+    current = await row(store);
+    expect(await cas(current, { phase: "recovered", proof: { phase: "observed", file, receipt, observation: signal("completed", 5) } })).toBe(false);
+    world.revoked = "done";
+    expect(await cas(current, { phase: "recovered", proof: { phase: "observed", file, receipt, observation: signal("completed", 5) } })).toBe(false);
+    world.confirmed = true;
+    world.slot = { ...file };
+    expect(await cas(current, { phase: "recovered", proof: { phase: "observed", file, receipt, observation: signal("completed", 5) } })).toBe(false);
+    world.slot = null;
+    expect(await cas(current, { phase: "recovered", proof: { phase: "observed", file, receipt, observation: signal("completed", 5) } })).toBe(true);
+    current = await row(store);
+    expect(current).toMatchObject({ version: 10, state: { phase: "recovered" } });
+    expect(await cas(current, { phase: "installing" })).toBe(false);
+    expect((await store.journal.read(executionID))!.pendingRevert).toBe(false);
+    store.close();
+  });
+
+  test("authority is judged at the trusted clock on every transition", async () => {
+    for (const t of [1, 9, 10, 20, 21, NaN]) {
+      const dir = dirOf();
+      const world = new World();
+      const { store, ready } = await sealed(dir, world);
+      world.now = t;
+      expect(await store.journal.compareAndSet(ready, { phase: "installing" })).toBe(t === 1);
+      store.close();
+
+      const evidenceDir = dirOf();
+      const evidenceWorld = new World();
+      const sealedEvidence = await sealed(evidenceDir, evidenceWorld);
+      expect(await sealedEvidence.store.journal.compareAndSet(sealedEvidence.ready,
+        { phase: "installing" })).toBe(true);
+      evidenceWorld.slot = { ...file };
+      evidenceWorld.now = t;
+      expect(await sealedEvidence.store.journal.compareAndSet(await row(sealedEvidence.store),
+        { phase: "installed", file })).toBe([1, 9, 10, 20].includes(t));
+      sealedEvidence.store.close();
+    }
+
+    const grant = { ...approval, rollback: { ...approval.rollback, expiresAtMs: 5 } };
+    const dir = dirOf();
+    const world = new World();
+    const { store, ready } = await sealed(dir, world, grant);
+    expect(await store.journal.compareAndSet(ready, { phase: "installing" })).toBe(true);
+    world.slot = { ...file };
+    world.now = 4;
+    expect(await store.journal.compareAndSet(await row(store), { phase: "installed", file })).toBe(true);
+    world.now = 5;
+    expect(await store.journal.compareAndSet(await row(store), { phase: "pending", file, attempt: id }))
+      .toBe(false);
+    expect(await store.reconcile(executionID)).toEqual({ kind: "refused", reason: "window-closed" });
+    store.close();
+
+    const lateWorld = new World();
+    lateWorld.now = 5;
+    const late = open(dirOf(), lateWorld, { create: true });
+    expect(late.acquire()).toBe(true);
+    expect(await late.provision({ plan, approval: grant, recordRef })).toBeNull();
+    late.close();
+  });
+
+  test("silent row edits are corrupt and a forged generation fences the instance", async () => {
+    const dir = dirOf();
+    const world = new World();
+    const { store, ready } = await sealed(dir, world);
+    expect(await store.journal.compareAndSet(ready, { phase: "installing" })).toBe(true);
+    const current = await row(store);
+    const raw = new Database(location(dir), { create: false, readwrite: true });
+    raw.prepare("UPDATE records SET version = 99 WHERE execution_id = ?").run(executionID);
+    raw.close();
+    await expect(store.journal.read(executionID))
+      .rejects.toMatchObject({ name: "WorkerStoreError", reason: "journal-corrupt" });
+    await expect(store.journal.compareAndSet(current, { phase: "installed", file }))
+      .rejects.toMatchObject({ name: "WorkerStoreError", reason: "journal-corrupt" });
+    await expect(store.reconcile(executionID))
+      .rejects.toMatchObject({ name: "WorkerStoreError", reason: "journal-corrupt" });
+    expect(store.journal.isCurrent(current)).toBe(false);
+    store.close();
+
+    const fencedDir = dirOf();
+    const fencedWorld = new World();
+    const { store: fencedStore, ready: fencedReady } = await sealed(fencedDir, fencedWorld);
+    const forged = new Database(location(fencedDir), { create: false, readwrite: true });
+    forged.prepare("UPDATE meta SET value = '999' WHERE key = 'generation'").run();
+    forged.close();
+    expect(fencedStore.held).toBe(false);
+    const seen = await fencedStore.journal.read(executionID);
+    expect(seen!.held).toEqual({ workerRef: "unheld", lockRef: "unheld", recordRef: "unheld" });
+    expect(await fencedStore.journal.compareAndSet(fencedReady, { phase: "installing" })).toBe(false);
+    expect(await fencedStore.reconcile(executionID)).toEqual({ kind: "refused", reason: "not-held" });
+    const foreign = {
+      ...approval, executionID: "exec-other",
+      rollback: { ...approval.rollback, executionID: "exec-other" },
+    };
+    expect(await fencedStore.provision({ plan, approval: foreign, recordRef: "record-2" })).toBeNull();
+    expect(fencedStore.acquire()).toBe(false);
+    fencedStore.close();
+  });
+
+  test("a closed store refuses everything", async () => {
+    const dir = dirOf();
+    const world = new World();
+    const { store, ready } = await sealed(dir, world);
+    store.close();
+    store.close();
+    expect(reason(() => store.acquire())).toBe("closed");
+    expect(reason(() => store.history(executionID))).toBe("closed");
+    await expect(store.journal.read(executionID))
+      .rejects.toMatchObject({ name: "WorkerStoreError", reason: "closed" });
+    await expect(store.journal.compareAndSet(ready, { phase: "installing" }))
+      .rejects.toMatchObject({ name: "WorkerStoreError", reason: "closed" });
+    await expect(store.journal.verifiedClaim?.(ready))
+      .rejects.toMatchObject({ name: "WorkerStoreError", reason: "closed" });
+    await expect(store.provision({ plan, approval, recordRef: "record-2" }))
+      .rejects.toMatchObject({ name: "WorkerStoreError", reason: "closed" });
+    await expect(store.reconcile(executionID))
+      .rejects.toMatchObject({ name: "WorkerStoreError", reason: "closed" });
+    expect(store.journal.isCurrent(ready)).toBe(false);
+    expect(store.held).toBe(false);
+    expect(await rollbackRestart(plan, executionID, fenced(world, store.journal)))
+      .toMatchObject({ ...blocked, code: "PORT_UNAVAILABLE" });
+  });
+
+  test("reconciliation advances only on independent evidence and never resends", async () => {
+    for (const late of [false, true]) {
+      const dir = dirOf();
+      const world = new World();
+      const { store, ready } = await sealed(dir, world);
+      expect(await store.journal.compareAndSet(ready, { phase: "installing" })).toBe(true);
+      world.slot = { ...file };
+      if (late) world.now = 12;
+      expect(await store.reconcile(executionID)).toMatchObject({
+        kind: "advanced", record: { version: 2, state: { phase: "installed", file } },
+      });
+      expect(await rollbackRestart(plan, executionID, fenced(world, store.journal)))
+        .toMatchObject({ status: "rolled-back", recovered: true });
+      expect(world.acts).toEqual(reversed);
+      store.close();
+    }
+
+    const stuckDir = dirOf();
+    const stuckWorld = new World();
+    const stuck = await sealed(stuckDir, stuckWorld);
+    expect(await stuck.store.journal.compareAndSet(stuck.ready, { phase: "installing" })).toBe(true);
+    expect(await stuck.store.reconcile(executionID)).toMatchObject({
+      kind: "waiting", reason: "install-unverified", record: { version: 1 },
+    });
+    expect(await runRestartOnce(plan, approval, fenced(stuckWorld, stuck.store.journal),
+      { pollIntervalMs: 1, maxPolls: 10 })).toMatchObject({ ...blocked, code: "DUPLICATE_EXECUTION" });
+    expect(await rollbackRestart(plan, executionID, fenced(stuckWorld, stuck.store.journal)))
+      .toMatchObject(blocked);
+    stuckWorld.slot = { ...file, contentDigest: "e".repeat(64) };
+    expect(await stuck.store.reconcile(executionID)).toMatchObject({
+      kind: "waiting", reason: "install-unverified",
+    });
+    stuck.store.close();
+
+    const dir = dirOf();
+    const world = new World();
+    const { store, ready } = await sealed(dir, world);
+    await installed(store, world, ready);
+    expect(await store.journal.compareAndSet(await row(store),
+      { phase: "pending", file, attempt: id })).toBe(true);
+    expect(await store.reconcile(executionID)).toMatchObject({
+      kind: "waiting", reason: "delivery-unconfirmed",
+    });
+    world.delivered = { ...receipt, attempt: { ...id, attemptID: `${operationID}:9` } };
+    expect(await store.reconcile(executionID)).toMatchObject({
+      kind: "waiting", reason: "delivery-unconfirmed",
+    });
+    world.delivered = structuredClone(receipt);
+    expect(await store.reconcile(executionID)).toMatchObject({
+      kind: "advanced", record: { version: 4, state: { phase: "accepted" } },
+    });
+    world.observed = signal("running", 3);
+    expect(await store.reconcile(executionID)).toMatchObject({
+      kind: "waiting", reason: "observation-unavailable",
+    });
+    world.observed = signal("running", 4);
+    expect(await store.reconcile(executionID)).toMatchObject({
+      kind: "advanced", record: { version: 5, state: { phase: "observed" } },
+    });
+    world.observed = signal("completed", 5);
+    expect(await store.reconcile(executionID)).toMatchObject({
+      kind: "advanced", record: { version: 6, state: { phase: "observed" } },
+    });
+    expect(await store.reconcile(executionID)).toMatchObject({
+      kind: "settled", record: { version: 6 },
+    });
+    expect(await store.reconcile("exec-missing")).toEqual({ kind: "refused", reason: "missing" });
+    store.release();
+    expect(await store.reconcile(executionID)).toEqual({ kind: "refused", reason: "not-held" });
+    expect(store.acquire()).toBe(true);
+    world.now = 21;
+    expect(await store.reconcile(executionID)).toEqual({ kind: "refused", reason: "window-closed" });
+    world.now = 1;
+    expect(await rollbackRestart(plan, executionID, fenced(world, store.journal)))
+      .toMatchObject({ status: "rolled-back", recovered: true });
+    expect(world.acts).toEqual(reversed);
+    store.close();
+  });
+
+  test("an interrupted withdrawal resumes from evidence across a reopen", async () => {
+    for (const which of ["remove", "restart", "revoke"] as Withdrawal[]) {
+      for (const outcome of ["done", "not-done", "unknown"] as ClaimOutcome[]) {
+        const dir = dirOf();
+        const world = new World();
+        const { store, ready } = await sealed(dir, world);
+        await installed(store, world, ready);
+        const first = await rollbackRestart(plan, executionID,
+          crashing(world, fenced(world, store.journal), ["claim", which, "after"]));
+        expect(first).toMatchObject(blocked);
+        const crashed = await row(store);
+        expect(crashed.state).toEqual({
+          phase: "reverting", proof: { phase: "installed", file }, claim: which,
+        });
+        const soFar = which === "remove" ? [] : which === "restart" ? ["remove"] : ["remove", "restart:rollback"];
+        expect(world.acts).toEqual(soFar);
+        expect(await store.reconcile(executionID)).toMatchObject({
+          kind: "claim", claim: which, outcome: "not-done",
+        });
+        const generation = store.generation;
+        const journalID = store.journalID;
+        setOutcome(world, which, "unknown");
+        store.close();
+
+        const { store: again } = await reopen(dir, world, journalID);
+        expect(again.generation!).toBeGreaterThan(generation!);
+        if (outcome === "unknown") {
+          expect(await rollbackRestart(plan, executionID, fenced(world, again.journal)))
+            .toMatchObject({ ...blocked, code: "ROLLBACK_FAILED" });
+          expect(world.acts).toEqual(soFar);
+          expect(await row(again)).toEqual(crashed);
+          setOutcome(world, which, "done");
+        } else {
+          setOutcome(world, which, outcome);
+        }
+        expect(await rollbackRestart(plan, executionID, fenced(world, again.journal)))
+          .toMatchObject({ status: "rolled-back", recovered: true });
+        const expected = outcome === "not-done"
+          ? [...reversed]
+          : which === "remove"
+            ? ["restart:rollback", "revoke"]
+            : which === "restart"
+              ? ["remove", "revoke"]
+              : ["remove", "restart:rollback"];
+        expect(world.acts).toEqual(expected);
+        expect(await row(again)).toMatchObject({ version: 6, state: { phase: "recovered" } });
+        again.close();
+      }
+    }
+
+    const dir = dirOf();
+    const world = new World();
+    const { store, ready } = await sealed(dir, world);
+    await installed(store, world, ready);
+    expect(await rollbackRestart(plan, executionID,
+      crashing(world, fenced(world, store.journal), ["recovered", null, "after"]))).toMatchObject(blocked);
+    expect(await row(store)).toMatchObject({ version: 6, state: { phase: "recovered" } });
+    expect(world.acts).toEqual(reversed);
+    const journalID = store.journalID;
+    store.close();
+    const { store: again, ports } = await reopen(dir, world, journalID);
+    expect(await rollbackRestart(plan, executionID, ports))
+      .toMatchObject({ ...blocked, code: "ROLLBACK_FAILED" });
+    expect(world.acts).toEqual(reversed);
+    expect(await row(again)).toMatchObject({ version: 6, state: { phase: "recovered" } });
+    again.close();
+  });
+
+  test("a killed worker's lease is taken over at the next generation", async () => {
+    const dir = dirOf();
+    const world = new World();
+    const creator = fresh(dir, world);
+    const journalID = creator.journalID;
+    creator.close();
+    const script = path.join(dir, "worker.ts");
+    const core = path.join(import.meta.dir, "..", "scripts", "restart-core.ts");
+    writeFileSync(script, [
+      `import { openLocalWorkerStore } from ${JSON.stringify(core)};`,
+      "const evidence = {",
+      "  async inspectTarget() { return { kind: \"absent\", path: \"/synthetic/worktree/opencode.json\", nonLink: true }; },",
+      "  async inspectCreated() { return { kind: \"missing\" }; },",
+      "  async delivery() { return null; },",
+      "  async observation() { return null; },",
+      "  async claim() { return \"unknown\"; },",
+      "  async baseline() { return null; },",
+      "  now: () => 1,",
+      "};",
+      "const store = openLocalWorkerStore({ path: process.argv[2]!, journalID: process.argv[3]!,",
+      "  evidence, owner: { workerRef: \"worker-1\", lockRef: \"lock-1\" } });",
+      "if (!store.acquire()) { console.log(\"REFUSED\"); process.exit(3); }",
+      "const ready = await store.provision({ plan: JSON.parse(process.argv[4]!),",
+      "  approval: JSON.parse(process.argv[5]!), recordRef: \"record-1\" });",
+      "const ok = ready !== null && await store.journal.compareAndSet(ready, { phase: \"installing\" });",
+      "if (!ok) { console.log(\"FAILED\"); process.exit(4); }",
+      "console.log(\"HELD \" + store.generation);",
+      "await Bun.stdin.text();",
+      "",
+    ].join("\n"));
+    const child = Bun.spawn([process.execPath, "run", script, location(dir), journalID,
+      JSON.stringify(plan), JSON.stringify(approval)],
+      { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    let parent: LocalWorkerStore | undefined;
+    try {
+      const line = await stdoutLine(child.stdout, 15000);
+      const match = /^HELD (\d+)$/.exec(line.trim());
+      expect(match).not.toBeNull();
+      const generation = Number(match![1]);
+      parent = open(dir, world, { journalID });
+      expect(parent.acquire()).toBe(false);
+      const snapshot = await parent.journal.read(executionID);
+      expect(snapshot).toMatchObject({
+        record: { version: 1, state: { phase: "installing" } },
+        held: { workerRef: "unheld", lockRef: "unheld", recordRef: "unheld" },
+      });
+      child.kill("SIGKILL");
+      await child.exited;
+      expect(child.signalCode).toBe("SIGKILL");
+      expect(parent.acquire()).toBe(true);
+      expect(parent.generation).toBe(generation + 1);
+      expect(await parent.reconcile(executionID)).toMatchObject({
+        kind: "waiting", reason: "install-unverified",
+      });
+      world.slot = { ...file };
+      expect(await parent.journal.compareAndSet(snapshot!.record, { phase: "installed", file })).toBe(true);
+      expect(await rollbackRestart(plan, executionID, fenced(world, parent.journal)))
+        .toMatchObject({ status: "rolled-back", recovered: true });
+      expect(world.acts).toEqual(reversed);
+    } finally {
+      try { child.kill("SIGKILL"); } catch { /* already exited */ }
+      await child.exited.catch(() => undefined);
+      parent?.close();
+    }
+  });
+
+  test("the journal and lock files are private", async () => {
+    const dir = dirOf();
+    const world = new World();
+    const { store } = await sealed(dir, world);
+    expect(existsSync(location(dir) + ".lock")).toBe(true);
+    expect(statSync(location(dir)).mode & 0o777).toBe(0o600);
+    expect(statSync(location(dir) + ".lock").mode & 0o777).toBe(0o600);
+    store.close();
   });
 });
