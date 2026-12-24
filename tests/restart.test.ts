@@ -2,808 +2,712 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual as same } from "node:util";
 import { describe, expect, test } from "bun:test";
 import { gzipSync } from "node:zlib";
 
 import {
   computePlanDigest,
-  createInMemoryExecutionLedger,
   rollbackRestart,
   runRestartOnce,
+  validatePlan,
+  type ActivitySnapshot,
   type ApprovalBinding,
-  type RecoveryInfo,
-  type RestartPlan,
+  type Attempt,
+  type Confirmation,
+  type CreatedFile,
+  type ExecutionPlan,
+  type JournalRecord,
+  type JournalState,
   type RestartPorts,
+  type ResumeReceipt,
+  type TaskObservation,
 } from "../scripts/restart-core";
 
-/**
- * Synthetic injected ports only. Nothing here touches a real host,
- * desktop, service, configuration, credential, background job or live
- * session; every "effect" is a recorded fake call and the fake clock
- * only advances virtual time.
- */
-
-const NOW = 1_700_000_000_000;
-const PACKAGE_DIGEST = "a".repeat(64);
-const INSTALLED_DIGEST = "b".repeat(64);
-const CREATED_PATH = "/synthetic/worktree/.opencode/plugins/trophilot.json";
-
-function makePlan(overrides: Partial<RestartPlan> = {}): RestartPlan {
-  return {
-    sessionID: "ses_restart_test",
-    appName: "Synthetic App",
-    appBundleID: "com.example.synthetic",
-    cliRef: "/synthetic/bin/opencode",
-    worktree: "/synthetic/worktree",
-    packageDigest: PACKAGE_DIGEST,
-    packageName: "trophilot",
-    packageVersion: "0.0.0",
-    taskRef: "small-task-ref",
-    authorizationChannelRef: "synthetic-manual-channel",
-    taskDeadlineMs: NOW + 60_000,
-    recoveryDeadlineMs: NOW + 300_000,
-    ...overrides,
-  };
-}
-
-function makeApproval(
-  plan: RestartPlan,
-  overrides: Partial<ApprovalBinding> = {},
-): ApprovalBinding {
-  return {
-    executionID: "exec-restart-1",
-    planDigest: computePlanDigest(plan),
-    expiresAtMs: NOW + 30_000,
-    ...overrides,
-  };
-}
-
-function makeRecoveryInfo(
-  plan: RestartPlan,
-  overrides: Partial<RecoveryInfo> = {},
-): RecoveryInfo {
-  return {
-    executionID: "exec-restart-1",
-    planDigest: computePlanDigest(plan),
-    sessionID: plan.sessionID,
-    worktree: plan.worktree,
-    createdPath: CREATED_PATH,
-    installedDigest: INSTALLED_DIGEST,
-    workerRef: "worker-1",
-    lockRef: "lock-1",
-    recordRef: "record-1",
-    recoveryDeadlineMs: plan.recoveryDeadlineMs,
-    stage: "restart",
-    ...overrides,
-  };
-}
-
-type Behavior = {
-  activity?: (callIndex: number) => unknown;
-  readiness?: unknown;
-  inspect?: unknown;
-  install?: unknown;
-  digest?: unknown;
-  remove?: unknown;
-  restart?: (input: { phase: "install" | "rollback" }, callIndex: number) => unknown;
-  auth?: unknown;
-  load?: unknown;
-  resume?: unknown;
-  observe?: (callIndex: number) => unknown;
-  trust?: unknown;
-  onRestart?: () => void;
+const plan: ExecutionPlan = {
+  sessionID: "ses_restart_test",
+  appName: "Synthetic App",
+  appBundleID: "com.example.synthetic",
+  cliRef: "/synthetic/bin/opencode",
+  worktree: "/synthetic/worktree",
+  packageDigest: "a".repeat(64),
+  packageName: "trophilot",
+  packageVersion: "0.0.0",
+  taskRef: "small-task-ref",
+  authorizationChannelRef: "synthetic-manual-channel",
+  serviceRef: "service-1",
+  packageOrigin: "/synthetic/reviewed",
+  manifestDigest: "b".repeat(64),
+  desktopApprovalHash: "c".repeat(64),
+  configDigest: "d".repeat(64),
+  baselineRef: "baseline-1",
+  taskDeadlineMs: 10,
+  recoveryDeadlineMs: 20,
+  effects: ["install", "restart", "authorize", "resume", "remove", "rollback-restart", "revoke"],
+};
+const executionID = "exec-restart-1";
+const planDigest = computePlanDigest(plan);
+const approval: ApprovalBinding = {
+  executionID, planDigest, expiresAtMs: 9, approvalRef: "deploy",
+  rollback: { executionID, planDigest, expiresAtMs: 21, approvalRef: "withdraw" },
+};
+const owner = { workerRef: "worker-1", lockRef: "lock-1", recordRef: "record-1" };
+const file: CreatedFile = {
+  kind: "created", createdPath: "/synthetic/worktree/opencode.json",
+  fileID: "device:inode:generation", contentDigest: plan.configDigest,
+  exclusive: true, regular: true, nonLink: true,
+};
+const idle = { target: "idle", otherActive: false } as const;
+const busy = { target: "busy", otherActive: false } as const;
+const operationID = createHash("sha256")
+  .update(JSON.stringify(["resume", executionID, planDigest])).digest("hex");
+const id: Attempt = {
+  executionID, operationID, attemptID: `${operationID}:1`, sessionID: plan.sessionID, taskRef: plan.taskRef,
+};
+const receipt: ResumeReceipt = { kind: "accepted", attempt: id, resumeRef: "service-receipt-1" };
+const signal = (kind: TaskObservation["kind"], priorVersion = 4): TaskObservation => ({
+  kind, priorVersion, attempt: id, resumeRef: receipt.resumeRef,
+});
+const confirmation: Confirmation = {
+  appName: plan.appName, appBundleID: plan.appBundleID, cliRef: plan.cliRef,
+  serviceRef: plan.serviceRef, sessionID: plan.sessionID, worktree: plan.worktree,
+  appHealthy: true, serviceHealthy: true, originalSessionRestored: true,
+  candidateAbsent: true, baselineRef: plan.baselineRef, baselineRestored: true,
 };
 
-function makePorts(behavior: Behavior = {}) {
-  const calls: string[] = [];
-  const state = { now: NOW, activityCalls: 0, observeCalls: 0, restartCalls: 0 };
-  const ledger = createInMemoryExecutionLedger();
+// In-memory model only. This store, including independent service evidence,
+// outlives each disposable worker and caller. It is NOT durable storage.
+class Store {
+  row: JournalRecord = structuredClone({ version: 0, owner, approval, state: { phase: "ready" } });
+  held = { ...owner };
+  pendingRevert = true;
+  slot: CreatedFile | null = null;
+  delivered: ResumeReceipt | null = null;
+  observed: TaskObservation | null = null;
+  confirmed = false;
+  activity: ActivitySnapshot = idle;
+  now = 1;
+  calls: string[] = [];
+  effects: string[] = [];
+  hook: (event: string) => void = () => {};
 
-  const resolve = async (value: unknown): Promise<never> => value as never;
+  event(name: string) {
+    this.calls.push(name);
+    this.hook(name);
+  }
 
-  const ports = {
+  current(expected: JournalRecord) {
+    return same(this.row, expected) && same(this.held, this.row.owner) &&
+      this.pendingRevert === (this.row.state.phase !== "recovered");
+  }
+
+  // Derive allowable successors from stored state, not a caller-provided
+  // copy of the next record. A commit and its version increment are atomic.
+  commit(expected: JournalRecord, next: JournalState): boolean {
+    if (!this.current(expected) || !this.pendingRevert) return false;
+    const { state: s, version } = this.row;
+    if (!Number.isFinite(this.now) || this.now > plan.recoveryDeadlineMs ||
+        this.now >= this.row.approval.rollback.expiresAtMs) return false;
+    let successor: JournalState;
+    switch (s.phase) {
+      case "ready":
+        successor = { phase: "installing" };
+        break;
+      case "installing":
+        if (!same(this.slot, file)) return false;
+        successor = { phase: "installed", file };
+        break;
+      case "installed":
+        successor = next.phase === "pending"
+          ? { phase: "pending", file, attempt: id }
+          : { phase: "reverting", proof: s };
+        break;
+      case "pending":
+        if (!this.delivered || !same(this.delivered, receipt)) return false;
+        successor = { phase: "accepted", file, receipt: this.delivered };
+        break;
+      case "accepted":
+      case "observed":
+        if (s.phase === "observed" && s.observation.kind !== "running") {
+          successor = { phase: "reverting", proof: s };
+          break;
+        }
+        if (!this.observed || !same(this.observed, signal(this.observed.kind, version))) return false;
+        successor = { phase: "observed", file, receipt, observation: this.observed };
+        break;
+      case "reverting":
+        if (!this.confirmed || this.slot !== null) return false;
+        successor = { phase: "recovered", proof: s.proof };
+        break;
+      default:
+        return false;
+    }
+    if (!same(next, successor)) return false;
+    this.row = structuredClone({ ...this.row, version: version + 1, state: successor });
+    this.pendingRevert = next.phase !== "recovered";
+    return true;
+  }
+}
+
+function worker(db: Store): RestartPorts {
+  const effect = (name: string, scope: { plan: ExecutionPlan; record: JournalRecord }) => {
+    db.effects.push(name);
+    if (!same(scope.plan, plan) || !db.current(scope.record) || !same(db.activity, idle) ||
+        !Object.isFrozen(scope.plan) || !Object.isFrozen(scope.plan.effects)) throw Error("unsafe effect");
+    db.event(name);
+  };
+  return {
     clock: {
-      nowMs: () => state.now,
-      sleepMs: async (ms: number) => {
-        state.now += ms;
-        calls.push(`sleep:${ms}`);
-      },
+      nowMs: () => db.now,
+      sleepMs: async ms => { db.now += ms; db.event("sleep"); },
     },
-    activity: {
-      check: async () => {
-        calls.push("activity");
-        state.activityCalls++;
-        const value = behavior.activity
-          ? behavior.activity(state.activityCalls)
-          : { target: "idle", otherActive: false };
-        return resolve(value);
+    activity: { check: async () => { db.event("activity"); return db.activity; } },
+    journal: {
+      async read(key) {
+        db.event(`read:${db.row.state.phase}`);
+        if (key !== db.row.approval.executionID) return null;
+        return structuredClone({ record: db.row, held: db.held, pendingRevert: db.pendingRevert });
       },
-    },
-    recovery: {
-      ensureReady: async () => {
-        calls.push("recovery");
-        return resolve(
-          behavior.readiness ?? {
-            kind: "ready",
-            workerRef: "worker-1",
-            lockRef: "lock-1",
-            recordRef: "record-1",
-          },
-        );
+      isCurrent: expected => db.current(expected),
+      async compareAndSet(expected, next) {
+        db.event(`cas:${next.phase}`);
+        const committed = db.commit(expected, next);
+        if (committed) db.event(`committed:${next.phase}`);
+        return committed;
       },
     },
     files: {
-      inspectTarget: async () => {
-        calls.push("inspect");
-        return resolve(behavior.inspect ?? { kind: "absent" });
+      async inspectTarget() {
+        db.event("inspect");
+        return db.slot ? { kind: "exists" } : { kind: "absent", nonLink: true, path: file.createdPath };
       },
-      install: async () => {
-        calls.push("install");
-        const value =
-          behavior.install !== undefined
-            ? typeof behavior.install === "function"
-              ? (behavior.install as () => unknown)()
-              : behavior.install
-            : { kind: "created", createdPath: CREATED_PATH, contentDigest: INSTALLED_DIGEST };
-        return resolve(value);
+      async install(scope) {
+        effect("install", scope);
+        if (db.slot) return { kind: "conflict" };
+        db.slot = { ...file };
+        return { ...db.slot };
       },
-      readCreatedDigest: async () => {
-        calls.push("digest");
-        return resolve(behavior.digest ?? { kind: "ok", digest: INSTALLED_DIGEST });
+      async inspectCreated() {
+        db.event("inspect-file");
+        return db.slot ? { ...db.slot } : { kind: "missing" };
       },
-      removeCreated: async () => {
-        calls.push("remove");
-        return resolve(behavior.remove ?? { kind: "removed" });
+      async removeCreated(scope, expected) {
+        effect("remove", scope);
+        if (!same(db.slot, expected) || !same(expected, file)) return { kind: "changed" };
+        db.slot = null;
+        return { kind: "removed" };
       },
     },
     restart: {
-      restartTarget: async (input: { phase: "install" | "rollback" }) => {
-        calls.push(`restart:${input.phase}`);
-        state.restartCalls++;
-        behavior.onRestart?.();
-        const value = behavior.restart
-          ? behavior.restart(input, state.restartCalls)
-          : { kind: "ok" };
-        return resolve(value);
+      async restartTarget(scope, phase) {
+        effect(`restart:${phase}`, scope);
+        return { kind: "ok" };
       },
     },
     desktop: {
-      awaitAuthorization: async () => {
-        calls.push("auth");
-        return resolve(behavior.auth ?? { kind: "approved" });
+      async awaitAuthorization(scope) {
+        effect("authorize", scope);
+        return { kind: "approved", desktopApprovalHash: plan.desktopApprovalHash };
       },
     },
     plugin: {
-      verifyLoaded: async () => {
-        calls.push("load");
-        return resolve(behavior.load ?? { kind: "loaded", packageDigest: PACKAGE_DIGEST });
+      async verifyLoaded() {
+        db.event("load");
+        const { packageDigest, packageOrigin, manifestDigest, packageName, packageVersion, serviceRef, sessionID } = plan;
+        return { kind: "loaded", packageDigest, packageOrigin, manifestDigest, packageName,
+          packageVersion, serviceRef, sessionID };
       },
     },
     resume: {
-      resumeOnce: async () => {
-        calls.push("resume");
-        return resolve(behavior.resume ?? { kind: "accepted", resumeRef: "resume-1" });
+      async resumeOnce(scope, attempt) {
+        effect("resume", scope);
+        if (db.row.state.phase !== "pending" || !same(attempt, id) || db.delivered) throw Error("dispatch");
+        db.delivered = structuredClone(receipt);
+        return structuredClone(db.delivered);
       },
-      observeTask: async () => {
-        calls.push("observe");
-        state.observeCalls++;
-        const value = behavior.observe
-          ? behavior.observe(state.observeCalls)
-          : { kind: "completed" };
-        return resolve(value);
+      async observeTask() {
+        db.event("observe");
+        db.observed = signal("completed", db.row.version);
+        return structuredClone(db.observed);
       },
     },
     trust: {
-      revokeAndConfirm: async () => {
-        calls.push("trust");
-        return resolve(behavior.trust ?? { kind: "revoked-confirmed" });
+      async revokeAndConfirm(scope) {
+        effect("revoke", scope);
+        return { kind: "revoked-confirmed" };
       },
     },
-    ledger,
-  } as unknown as RestartPorts;
-
-  const count = (name: string) =>
-    calls.filter((call) => call === name || call.startsWith(`${name}:`)).length;
-
-  return { ports, calls, state, ledger, count };
+    recovery: {
+      async confirm() {
+        db.event("confirm");
+        db.confirmed = true;
+        return { ...confirmation };
+      },
+    },
+  };
 }
 
-async function runOk(behavior: Behavior = {}, planOverrides: Partial<RestartPlan> = {}) {
-  const fake = makePorts(behavior);
-  const plan = makePlan(planOverrides);
-  const result = await runRestartOnce(plan, makeApproval(plan), fake.ports, {
-    pollIntervalMs: 5_000,
-  });
-  return { ...fake, plan, result };
+const run = (db: Store, ports = worker(db)) =>
+  runRestartOnce(plan, db.row.approval, ports, { pollIntervalMs: 1, maxPolls: 10 });
+const rollback = (db: Store) => rollbackRestart(plan, executionID, worker(db));
+const blocked = { status: "failed", recovered: false };
+const beforeDispatch = ["install", "restart:install", "authorize"];
+const submitted = [...beforeDispatch, "resume"];
+const reversed = ["remove", "restart:rollback", "revoke"];
+
+async function crashAfter(phase: JournalState["phase"]) {
+  const db = new Store();
+  db.hook = event => { if (event === `committed:${phase}`) throw Error("lost worker acknowledgment"); };
+  expect(await run(db)).toMatchObject(blocked);
+  db.hook = () => {};
+  expect(db.row.state.phase).toBe(phase);
+  return db;
 }
 
-describe("restart state machine: normal path", () => {
-  test("resumes once, waits for completion, and succeeds only on the signal", async () => {
-    const { result, calls, count } = await runOk({
-      observe: (n) => ({ kind: n < 3 ? "running" : "completed" }),
+describe("worker-owned restart protocol", () => {
+  test("durable pending precedes one dispatch; completion and confirmed withdrawal precede success", async () => {
+    const db = new Store();
+    const ports = worker(db);
+    ports.resume.observeTask = async () => {
+      db.observed = signal(db.row.version < 6 ? "running" : "completed", db.row.version);
+      return db.observed;
+    };
+    expect(await run(db, ports)).toMatchObject({
+      status: "succeeded", resume: "resumed", recovered: true, rolledBack: true, planDigest, executionID,
     });
-    expect(result.status).toBe("succeeded");
-    if (result.status !== "succeeded") return;
-    expect(result.resume).toBe("resumed");
-    expect(result.packageDigest).toBe(PACKAGE_DIGEST);
-    // Final success requires the default rollback to be confirmed.
-    expect(result.rolledBack).toBe(true);
-    expect(result.recovered).toBe(true);
-    expect(count("remove")).toBe(1);
-    expect(count("restart:rollback")).toBe(1);
-    expect(count("trust")).toBe(1);
-    expect(result.recoveryInfo.workerRef).toBe("worker-1");
-    expect(count("resume")).toBe(1);
-    expect(count("observe")).toBe(3);
-    const order = ["install", "restart:install", "auth", "load", "resume"];
-    const positions = order.map((name) => calls.indexOf(name));
-    expect(positions).toEqual([...positions].sort((a, b) => a - b));
-    expect(positions.every((p) => p >= 0)).toBe(true);
+    expect(db.now).toBe(3);
+    expect(db.effects).toEqual([...submitted, ...reversed]);
+    expect(db.calls.indexOf("committed:pending")).toBeLessThan(db.calls.indexOf("resume"));
+    expect(db.calls.indexOf("confirm")).toBeLessThan(db.calls.indexOf("committed:recovered"));
+    expect(db.row).toMatchObject({ version: 9, state: { phase: "recovered" } });
+    expect(await run(db)).toMatchObject({ ...blocked, code: "DUPLICATE_EXECUTION" });
+    expect(await rollback(db)).toMatchObject(blocked);
+    expect(db.effects).toEqual([...submitted, ...reversed]);
   });
 
-  test("skips resume when the target task is already running at pre-resume check", async () => {
-    const { result, count } = await runOk({
-      // Activity calls: first gate, install gate, restart gate, auth
-      // gate are idle; the pre-resume probe (#5) sees the running task;
-      // rollback gates after completion are idle again.
-      activity: (n) =>
-        n === 5 ? { target: "busy", otherActive: false } : { target: "idle", otherActive: false },
-    });
-    expect(result.status).toBe("succeeded");
-    if (result.status !== "succeeded") return;
-    expect(result.resume).toBe("already-running");
-    expect(result.recovered).toBe(true);
-    expect(count("resume")).toBe(0);
-  });
-});
-
-describe("restart state machine: approval, deadlines and one-time ID", () => {
-  test("rejects a binding mismatch before any port side effect", async () => {
-    const fake = makePorts();
-    const plan = makePlan();
-    const result = await runRestartOnce(
-      plan,
-      makeApproval(plan, { planDigest: "0".repeat(64) }),
-      fake.ports,
-    );
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("APPROVAL_BINDING_MISMATCH");
-    expect(fake.calls).toEqual([]);
+  test("two recreated workers racing the same version cannot both dispatch or remove", async () => {
+    const db = new Store();
+    const runs = await Promise.all([run(db), run(db)]);
+    expect(runs.filter(r => r.status === "succeeded")).toHaveLength(1);
+    expect(db.effects).toEqual([...submitted, ...reversed]);
+    const second = await crashAfter("installed");
+    const stale = structuredClone(second.row);
+    const attempts = await Promise.all([rollback(second), rollback(second)]);
+    expect(attempts.filter(r => r.recovered)).toHaveLength(1);
+    expect(second.effects).toEqual(["install", ...reversed]);
+    expect(await worker(second).journal.compareAndSet(stale, { phase: "pending", file, attempt: id })).toBe(false);
   });
 
-  test("rejects an expired approval without consuming the execution", async () => {
-    const fake = makePorts();
-    const plan = makePlan();
-    const result = await runRestartOnce(
-      plan,
-      makeApproval(plan, { expiresAtMs: NOW - 1 }),
-      fake.ports,
-    );
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("APPROVAL_EXPIRED");
-    expect(fake.count("activity")).toBe(0);
-    expect(fake.count("install")).toBe(0);
-  });
-
-  test("rejects a run started at/after the task deadline", async () => {
-    const fake = makePorts();
-    const plan = makePlan({ taskDeadlineMs: NOW - 1_000, recoveryDeadlineMs: NOW + 60_000 });
-    const result = await runRestartOnce(plan, makeApproval(plan), fake.ports);
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("TASK_DEADLINE_EXCEEDED");
-    expect(fake.count("install")).toBe(0);
-  });
-
-  test("consumes the execution ID once; a replay changes nothing", async () => {
-    const fake = makePorts();
-    const plan = makePlan();
-    const approval = makeApproval(plan);
-    const first = await runRestartOnce(plan, approval, fake.ports);
-    expect(first.status).toBe("succeeded");
-    const snapshot = [...fake.calls];
-    const second = await runRestartOnce(plan, approval, fake.ports);
-    expect(second.status).toBe("failed");
-    if (second.status !== "failed") return;
-    expect(second.code).toBe("DUPLICATE_EXECUTION");
-    expect(second.stage).toBe("approval");
-    expect(fake.calls).toEqual(snapshot);
-  });
-
-  test("rejects an invalid plan (recovery deadline not after task deadline)", async () => {
-    const fake = makePorts();
-    const plan = makePlan({ taskDeadlineMs: NOW + 60_000, recoveryDeadlineMs: NOW + 60_000 });
-    const result = await runRestartOnce(plan, makeApproval(plan), fake.ports);
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("PLAN_INVALID");
-    expect(fake.count("install")).toBe(0);
-  });
-});
-
-describe("restart state machine: activity and recovery gates", () => {
-  test("stops before install when the target session is busy", async () => {
-    const { result, count } = await runOk({
-      activity: () => ({ target: "busy", otherActive: false }),
-    });
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("ACTIVITY_BUSY");
-    expect(result.installed).toBe(false);
-    expect(count("recovery")).toBe(0);
-    expect(count("install")).toBe(0);
-  });
-
-  test("stops when activity is unknown or malformed", async () => {
-    for (const activity of [
-      () => ({ target: "unknown", otherActive: false }),
-      () => undefined,
-      () => ({ target: "idle", otherActive: "unknown" }),
-    ]) {
-      const { result, count } = await runOk({ activity });
-      expect(result.status).toBe("failed");
-      if (result.status !== "failed") return;
-      expect(result.code).toBe("ACTIVITY_UNKNOWN");
-      expect(count("install")).toBe(0);
+  test("CAS refusal or a false acknowledgment is not durable pending", async () => {
+    for (const ack of [false, true]) {
+      const db = new Store();
+      const ports = worker(db);
+      const cas = ports.journal.compareAndSet;
+      ports.journal.compareAndSet = (row, next) =>
+        next.phase === "pending" ? Promise.resolve(ack) : cas(row, next);
+      expect(await run(db, ports)).toMatchObject(blocked);
+      expect(db.row.state.phase).toBe("installed");
+      expect(db.effects).toEqual(beforeDispatch);
     }
   });
 
-  test("stops when another session is active", async () => {
-    const { result, count } = await runOk({
-      activity: () => ({ target: "idle", otherActive: true }),
+  for (const phase of ["installing", "pending", "accepted", "reverting"] as const) {
+    test(`lost ${phase} acknowledgment cannot be replayed or treated as terminal`, async () => {
+      const db = await crashAfter(phase);
+      const prior = [...db.effects];
+      expect(await run(db)).toMatchObject(blocked);
+      expect(await rollback(db)).toMatchObject(blocked);
+      expect(db.effects).toEqual(prior);
+      expect(db.effects).not.toContain("remove");
     });
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("OTHER_ACTIVE_SESSIONS");
-    expect(count("install")).toBe(0);
-  });
+  }
 
-  test("treats a merely submitted recovery job as not ready", async () => {
-    const { result, count } = await runOk({ readiness: { kind: "submitted" } });
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("RECOVERY_NOT_READY");
-    expect(result.recovered).toBe(false);
-    expect(count("install")).toBe(0);
-    expect(count("restart:install")).toBe(0);
-  });
-
-  test("requires worker, lock and persisted record refs for readiness", async () => {
-    const { result, count } = await runOk({
-      readiness: { kind: "ready", workerRef: "worker-1", lockRef: "lock-1" },
+  test("dispatch crashes after delivery; only worker reconciliation permits a later rollback", async () => {
+    const db = new Store();
+    const ports = worker(db);
+    const dispatch = ports.resume.resumeOnce;
+    ports.resume.resumeOnce = async (...args) => { await dispatch(...args); throw Error("crash"); };
+    expect(await run(db, ports)).toMatchObject({
+      ...blocked, recoveryInfo: { record: { version: 3, state: { phase: "pending", attempt: id } } },
     });
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("RECOVERY_NOT_READY");
-    expect(count("install")).toBe(0);
+    expect(db.delivered).toEqual(receipt);
+    expect(db.row.state).toEqual({ phase: "pending", file, attempt: id });
+    expect(await rollback(db)).toMatchObject(blocked);
+    expect(await run(db)).toMatchObject(blocked);
+    expect(db.effects).toEqual(submitted);
+    expect(db.commit(db.row, { phase: "accepted", file, receipt })).toBe(true);
+    expect(await rollback(db)).toMatchObject(blocked);
+    const stale = structuredClone(db.row);
+    db.observed = signal("running");
+    expect(db.commit(db.row, { phase: "observed", file, receipt, observation: db.observed })).toBe(true);
+    expect(db.commit(stale, { phase: "installed", file })).toBe(false);
+    expect(db.commit(db.row, { phase: "installed", file })).toBe(false);
+    expect(await rollback(db)).toMatchObject(blocked);
+    db.observed = signal("completed", 5);
+    expect(db.commit(db.row, { phase: "observed", file, receipt, observation: db.observed })).toBe(true);
+    expect(await rollback(db)).toMatchObject({ status: "rolled-back", recovered: true });
+    expect(db.effects).toEqual([...submitted, ...reversed]);
   });
 
-  test("stops on a pre-existing target instead of overwriting it", async () => {
-    const { result, count } = await runOk({ inspect: { kind: "exists" } });
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("INSTALL_CONFLICT");
-    expect(count("install")).toBe(0);
-    expect(count("restart:install")).toBe(0);
-  });
-});
-
-describe("restart state machine: failures and rollback boundaries", () => {
-  test("restart failure rolls back in order and confirms recovery", async () => {
-    const { result, calls, count } = await runOk({
-      restart: (input) => (input.phase === "install" ? { kind: "failed" } : { kind: "ok" }),
-    });
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("RESTART_FAILED");
-    expect(result.rolledBack).toBe(true);
-    expect(result.recovered).toBe(true);
-    expect(count("remove")).toBe(1);
-    expect(count("restart:rollback")).toBe(1);
-    expect(count("trust")).toBe(1);
-    expect(calls.indexOf("remove")).toBeLessThan(calls.indexOf("restart:rollback"));
-    // Activity re-checked before removal and again before rollback restart.
-    expect(count("activity")).toBeGreaterThanOrEqual(4);
-  });
-
-  test("desktop authorization blocked rolls back without resuming", async () => {
-    const { result, count } = await runOk({ auth: { kind: "blocked" } });
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("DESKTOP_AUTHORIZATION_BLOCKED");
-    expect(result.recovered).toBe(true);
-    expect(count("resume")).toBe(0);
-  });
-
-  test("unconfirmed plugin load rolls back without resuming", async () => {
-    const { result, count } = await runOk({
-      load: { kind: "loaded", packageDigest: "c".repeat(64) },
-    });
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("PLUGIN_LOAD_UNCONFIRMED");
-    expect(count("resume")).toBe(0);
-  });
-
-  test("a lost resume receipt is never retried and rolls back", async () => {
-    const { result, count } = await runOk({ resume: { kind: "unknown" } });
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("RESUME_RECEIPT_UNKNOWN");
-    expect(result.recovered).toBe(true);
-    expect(count("resume")).toBe(1);
-    expect(count("observe")).toBe(0);
-  });
-
-  test("a failed task rolls back after its failure signal", async () => {
-    const { result, count } = await runOk({ observe: () => ({ kind: "failed" }) });
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("TASK_FAILED");
-    expect(count("resume")).toBe(1);
-    expect(result.recovered).toBe(true);
-  });
-
-  test("waits until the task deadline instead of interrupting immediately", async () => {
-    const { result, state, count } = await runOk(
-      { observe: () => ({ kind: "running" }) },
-      { taskDeadlineMs: NOW + 25_000, recoveryDeadlineMs: NOW + 300_000 },
-    );
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("TASK_DEADLINE_EXCEEDED");
-    expect(result.stage).toBe("task-wait");
-    expect(count("observe")).toBeGreaterThan(1);
-    expect(count("resume")).toBe(1);
-    expect(state.now).toBeGreaterThanOrEqual(NOW + 25_000);
-    expect(result.recovered).toBe(true);
-  });
-
-  test("external modification blocks rollback and retains recovery info", async () => {
-    const { result, count } = await runOk({
-      restart: (input) => (input.phase === "install" ? { kind: "failed" } : { kind: "ok" }),
-      digest: { kind: "ok", digest: "c".repeat(64) },
-    });
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("EXTERNAL_MODIFICATION");
-    expect(result.stage).toBe("rollback");
-    expect(result.recovered).toBe(false);
-    expect(count("remove")).toBe(0);
-    expect(result.recoveryInfo?.createdPath).toBe(CREATED_PATH);
-    expect(result.recoveryInfo?.installedDigest).toBe(INSTALLED_DIGEST);
-  });
-
-  test("another active session appearing at rollback time blocks rollback", async () => {
-    const { result, count } = await runOk({
-      activity: (n) =>
-        n >= 3 ? { target: "idle", otherActive: true } : { target: "idle", otherActive: false },
-      restart: (input) => (input.phase === "install" ? { kind: "failed" } : { kind: "ok" }),
-    });
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("OTHER_ACTIVE_SESSIONS");
-    expect(result.stage).toBe("rollback");
-    expect(result.recovered).toBe(false);
-    expect(count("remove")).toBe(0);
-    expect(count("restart:rollback")).toBe(0);
-    expect(result.recoveryInfo?.createdPath).toBe(CREATED_PATH);
-  });
-
-  test("an expired recovery window forbids rollback", async () => {
-    const fake = makePorts({
-      restart: (input) => (input.phase === "install" ? { kind: "failed" } : { kind: "ok" }),
-    });
-    const original = fake.ports.restart.restartTarget;
-    fake.ports.restart.restartTarget = async (input) => {
-      const value = await original(input);
-      if (input.phase === "install") fake.state.now = NOW + 300_001;
-      return value;
-    };
-    const plan = makePlan();
-    const result = await runRestartOnce(plan, makeApproval(plan), fake.ports);
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("ROLLBACK_WINDOW_EXPIRED");
-    expect(result.recovered).toBe(false);
-    expect(fake.count("remove")).toBe(0);
-    expect(fake.count("restart:rollback")).toBe(0);
-    expect(result.recoveryInfo?.createdPath).toBe(CREATED_PATH);
-  });
-
-  test("unprovable trust revocation is reported as not recovered", async () => {
-    const { result, count } = await runOk({
-      restart: (input) => (input.phase === "install" ? { kind: "failed" } : { kind: "ok" }),
-      trust: { kind: "not-confirmed" },
-    });
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("ROLLBACK_TRUST_UNCONFIRMED");
-    expect(result.rolledBack).toBe(true);
-    expect(result.recovered).toBe(false);
-    expect(count("remove")).toBe(1);
-  });
-
-  test("standalone rollbackRestart re-checks and removes only the created file", async () => {
-    const fake = makePorts();
-    const plan = makePlan();
-    const recoveryInfo: RecoveryInfo = {
-      executionID: "exec-restart-1",
-      planDigest: computePlanDigest(plan),
-      sessionID: plan.sessionID,
-      worktree: plan.worktree,
-      createdPath: CREATED_PATH,
-      installedDigest: INSTALLED_DIGEST,
-      workerRef: "worker-1",
-      lockRef: "lock-1",
-      recordRef: "record-1",
-      recoveryDeadlineMs: plan.recoveryDeadlineMs,
-      stage: "restart",
-    };
-    const result = await rollbackRestart(plan, recoveryInfo, fake.ports);
-    expect(result.status).toBe("rolled-back");
-    expect(fake.count("remove")).toBe(1);
-    expect(fake.count("restart:rollback")).toBe(1);
-    expect(fake.count("recovery")).toBe(1);
-    // Gates before removal, rollback restart and trust revocation.
-    expect(fake.count("activity")).toBe(4);
-  });
-});
-
-describe("review regressions: gates, late completion, uncertain writes", () => {
-  test("a target that becomes busy after install is not restart-interrupted", async () => {
-    const { result, count } = await runOk({
-      activity: (n) =>
-        n >= 3 ? { target: "busy", otherActive: false } : { target: "idle", otherActive: false },
-    });
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    // Activity calls 1-2 idle (first/install gates); call 3 is the gate
-    // immediately before restart, and rollback gates stay busy.
-    expect(result.code).toBe("ROLLBACK_BLOCKED_ACTIVITY");
-    expect(result.stage).toBe("rollback");
-    expect(count("install")).toBe(1);
-    expect(count("restart:install")).toBe(0);
-    expect(count("remove")).toBe(0);
-    expect(result.recovered).toBe(false);
-    expect(result.recoveryInfo?.createdPath).toBe(CREATED_PATH);
-  });
-
-  test("a target that becomes busy before authorization is not authorized/resumed", async () => {
-    const { result, count } = await runOk({
-      activity: (n) =>
-        n >= 4 ? { target: "busy", otherActive: false } : { target: "idle", otherActive: false },
-    });
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(count("restart:install")).toBe(1);
-    expect(count("auth")).toBe(0);
-    expect(count("resume")).toBe(0);
-    expect(count("remove")).toBe(0);
-    expect(result.recovered).toBe(false);
-  });
-
-  test("a restart that overruns the task deadline stops before authorization", async () => {
-    const holder: { fake?: ReturnType<typeof makePorts> } = {};
-    const fake = makePorts({
-      restart: (input) => {
-        if (input.phase === "install" && holder.fake) holder.fake.state.now = NOW + 61_000;
-        return { kind: "ok" };
-      },
-    });
-    holder.fake = fake;
-    const plan = makePlan();
-    const result = await runRestartOnce(
-      plan,
-      makeApproval(plan, { expiresAtMs: NOW + 120_000 }),
-      fake.ports,
-    );
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("TASK_DEADLINE_EXCEEDED");
-    expect(result.stage).toBe("desktop-authorization");
-    expect(fake.count("auth")).toBe(0);
-    expect(fake.count("resume")).toBe(0);
-    expect(result.recovered).toBe(true);
-  });
-
-  test("a completion arriving after the task deadline is not success", async () => {
-    const holder: { fake?: ReturnType<typeof makePorts> } = {};
-    const fake = makePorts({
-      observe: () => {
-        if (holder.fake) holder.fake.state.now = NOW + 61_000;
-        return { kind: "completed" };
-      },
-    });
-    holder.fake = fake;
-    const plan = makePlan();
-    const result = await runRestartOnce(
-      plan,
-      makeApproval(plan, { expiresAtMs: NOW + 120_000 }),
-      fake.ports,
-    );
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("TASK_DEADLINE_EXCEEDED");
-    expect(result.stage).toBe("task-wait");
-    expect(fake.count("remove")).toBe(1);
-    expect(result.recovered).toBe(true);
-  });
-
-  test("timely completion with blocked rollback is failure, not success", async () => {
-    const { result, count } = await runOk({
-      digest: { kind: "ok", digest: "c".repeat(64) },
-    });
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.stage).toBe("rollback");
-    expect(result.code).toBe("EXTERNAL_MODIFICATION");
-    expect(result.recovered).toBe(false);
-    expect(count("remove")).toBe(0);
-    expect(result.recoveryInfo?.createdPath).toBe(CREATED_PATH);
-    expect(result.recoveryInfo?.installedDigest).toBe(INSTALLED_DIGEST);
-  });
-
-  test("an uncertain install write is neither assumed recovered nor blind-deleted", async () => {
-    for (const install of [
-      () => {
-        throw new Error("boom");
-      },
-      () => ({ kind: "created" }),
-      () => undefined,
+  test("bad grant, scope, metadata, effects or preview-only plan stops before effects", async () => {
+    for (const changes of [
+      { packageName: {} }, { packageName: null }, { packageName: "../trophilot" },
+      { packageName: "" }, { packageVersion: 1 }, { worktree: "/x/../other" },
+      { worktree: "/" }, { worktree: "/other/" }, { worktree: "relative" },
+      { effects: plan.effects.slice(1) }, { serviceRef: undefined }, { packageOrigin: "relative" },
+      { manifestDigest: "bad" }, { authorizationChannelRef: "unconfirmed" }, { recoveryDeadlineMs: 10 },
     ]) {
-      const { result, count } = await runOk({ install });
-      expect(result.status).toBe("failed");
-      if (result.status !== "failed") return;
-      expect(result.code).toBe("INSTALL_FAILED");
-      expect(result.stage).toBe("install");
-      expect(result.recovered).toBe(false);
-      expect(result.installed).toBe(true);
-      expect(result.recoveryInfo?.installUncertain).toBe(true);
-      expect(count("remove")).toBe(0);
-      expect(count("restart:install")).toBe(0);
+      const bad = { ...plan, ...changes } as ExecutionPlan;
+      const db = new Store();
+      expect(await runRestartOnce(bad, approval, worker(db))).toMatchObject({ ...blocked, code: "PLAN_INVALID" });
+      expect(db.calls).toEqual([]);
+    }
+    expect(validatePlan({ ...plan, packageName: 1 as never })).toContain("packageName-invalid");
+    for (const changes of [{ expiresAtMs: 1 }, { planDigest: "f".repeat(64) }, { executionID: "other" }]) {
+      const db = new Store();
+      expect(await runRestartOnce(plan, { ...approval, ...changes }, worker(db))).toMatchObject(blocked);
+      expect(db.calls).toEqual([]);
+    }
+    for (const key of ["serviceRef", "packageOrigin", "manifestDigest", "configDigest",
+      "baselineRef", "desktopApprovalHash", "worktree", "sessionID"] as const) {
+      const changed = { ...plan, [key]: key.endsWith("Digest") || key.endsWith("Hash") ? "f".repeat(64) : "/other" };
+      expect(computePlanDigest(changed)).not.toBe(planDigest);
+      const db = new Store();
+      expect(await runRestartOnce(changed, approval, worker(db))).toMatchObject(blocked);
+      expect(db.calls).toEqual([]);
+    }
+    for (const rollback of [
+      undefined, { ...approval.rollback, approvalRef: approval.approvalRef },
+      { ...approval.rollback, executionID: "other" }, { ...approval.rollback, planDigest: "0".repeat(64) },
+      { ...approval.rollback, expiresAtMs: 1 }, { ...approval.rollback, approvalRef: "not-provisioned" },
+    ]) {
+      const db = new Store();
+      expect(await runRestartOnce(plan, { ...approval, rollback } as ApprovalBinding, worker(db))).toMatchObject(blocked);
+      expect(db.effects).toEqual([]);
     }
   });
 
-  test("an explicit install failure receipt creates nothing and needs no deletion", async () => {
-    const { result, count } = await runOk({ install: { kind: "failed" } });
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("INSTALL_FAILED");
-    expect(result.recovered).toBe(true);
-    expect(result.installed).toBe(false);
-    expect(count("remove")).toBe(0);
+  test("original plan, nested effects and both grants cannot drift during awaits", async () => {
+    const db = new Store();
+    const input = structuredClone(plan);
+    const grant = structuredClone(approval);
+    db.hook = event => {
+      if (event !== "activity") return;
+      Object.assign(input, { worktree: "/other", serviceRef: "other", manifestDigest: "other", packageOrigin: "/other" });
+      Object.assign(input.effects, { 0: "other" });
+      Object.assign(grant, { executionID: "other", expiresAtMs: 0 });
+      Object.assign(grant.rollback, { approvalRef: "other", expiresAtMs: 0 });
+    };
+    expect(await runRestartOnce(input, grant, worker(db))).toMatchObject({ status: "succeeded", executionID, planDigest });
+    expect(db.effects).toEqual([...submitted, ...reversed]);
   });
 
-  test("standalone rollback rejects a recovery record mismatched to the plan", async () => {
-    const fake = makePorts();
-    const plan = makePlan();
-    const result = await rollbackRestart(
-      plan,
-      makeRecoveryInfo(plan, { planDigest: "0".repeat(64) }),
-      fake.ports,
-    );
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("APPROVAL_BINDING_MISMATCH");
-    expect(fake.count("remove")).toBe(0);
-    expect(fake.count("activity")).toBe(0);
-    expect(fake.count("recovery")).toBe(0);
+  test("missing worker, stale live lease or missing pending revert blocks all target writes", async () => {
+    for (const change of ["missing", "submitted", "lock", "worker", "record", "pending"]) {
+      const db = new Store();
+      const ports = worker(db);
+      if (change === "missing") ports.journal.read = async () => null;
+      if (change === "submitted") ports.journal.read = async () => ({ kind: "submitted" } as never);
+      if (change === "lock") db.held.lockRef = "other";
+      if (change === "worker") db.held.workerRef = "other";
+      if (change === "record") db.held.recordRef = "other";
+      if (change === "pending") db.pendingRevert = false;
+      expect(await run(db, ports)).toMatchObject(blocked);
+      expect(db.effects).toEqual([]);
+    }
+  });
+});
+
+describe("delivery and evidence", () => {
+  test("unknown, failed, already-running, malformed or foreign receipt stays pending", async () => {
+    for (const result of [
+      null, { kind: "unknown" }, { kind: "failed" }, { kind: "already-running" },
+      { kind: "accepted", attempt: id }, { ...receipt, resumeRef: "" },
+      ...Object.keys(id).map(key => ({ ...receipt, attempt: { ...id, [key]: "other" } })),
+    ]) {
+      const db = new Store();
+      const ports = worker(db);
+      const dispatch = ports.resume.resumeOnce;
+      ports.resume.resumeOnce = async (...args) => { await dispatch(...args); return result as never; };
+      expect(await run(db, ports)).toMatchObject({ ...blocked, code: "RESUME_RECEIPT_UNKNOWN" });
+      expect(db.row.state.phase).toBe("pending");
+      expect(await rollback(db)).toMatchObject(blocked);
+      expect(db.effects).toEqual(submitted);
+      expect(db.calls).not.toContain("observe");
+    }
   });
 
-  test("standalone rollback requires the persisted lock/reference record", async () => {
-    const fake = makePorts();
-    const plan = makePlan();
-    const result = await rollbackRestart(
-      plan,
-      makeRecoveryInfo(plan, { lockRef: null }),
-      fake.ports,
-    );
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("RECOVERY_NOT_READY");
-    expect(fake.count("remove")).toBe(0);
-    expect(fake.count("recovery")).toBe(0);
+  test("running then stale, contradictory, missing or foreign observation cannot unlock either path", async () => {
+    const completed = signal("completed", 5);
+    for (const result of [
+      { kind: "unknown" }, { kind: "completed" }, signal("completed"), signal("failed", 6),
+      { ...completed, kind: "not-delivered" }, { ...completed, resumeRef: "" },
+      { ...completed, resumeRef: "other" }, { ...completed, attempt: { ...id, taskRef: "other" } },
+      { ...completed, attempt: { ...id, attemptID: "stale" } },
+    ]) {
+      const db = new Store();
+      const ports = worker(db);
+      ports.resume.observeTask = async () => {
+        if (db.row.version === 4) return db.observed = signal("running");
+        return result as never;
+      };
+      expect(await run(db, ports)).toMatchObject({ ...blocked, code: "TASK_OBSERVATION_UNKNOWN" });
+      expect(db.row).toMatchObject({ version: 5, state: { observation: { kind: "running" } } });
+      expect(await rollback(db)).toMatchObject(blocked);
+      expect(db.effects).toEqual(submitted);
+    }
   });
 
-  test("standalone rollback re-confirms recovery readiness holding the same lock", async () => {
-    const fake = makePorts({ readiness: { kind: "submitted" } });
-    const plan = makePlan();
-    const result = await rollbackRestart(plan, makeRecoveryInfo(plan), fake.ports);
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("RECOVERY_NOT_READY");
-    expect(fake.count("recovery")).toBe(1);
-    expect(fake.count("remove")).toBe(0);
+  test("a failed task permits recovery but never task success", async () => {
+    const db = new Store();
+    const ports = worker(db);
+    ports.resume.observeTask = async () => db.observed = signal("failed");
+    expect(await run(db, ports)).toMatchObject({
+      status: "failed", stage: "task-wait", code: "TASK_FAILED", recovered: true, rolledBack: true,
+    });
+    expect(db.effects).toEqual([...submitted, ...reversed]);
   });
 
-  for (const gate of [1, 2, 3, 4]) {
-    test(`rollback stops after activity gate ${gate} crosses the deadline`, async () => {
-      const plan = makePlan();
-      const info = makeRecoveryInfo(plan);
-      for (const now of [plan.recoveryDeadlineMs + 1, NaN]) {
-        const fake = makePorts({
-          activity(n) {
-            if (n === gate) fake.state.now = now;
-            return { target: "idle", otherActive: false };
-          },
-        });
-        expect(await rollbackRestart(plan, info, fake.ports)).toMatchObject({
-          status: "failed", stage: "rollback", code: "ROLLBACK_WINDOW_EXPIRED",
-          recovered: false, rolledBack: gate > 2, recoveryInfo: info,
-        });
-        expect(fake.calls).toEqual([
-          "recovery", "activity", "digest", "activity", "remove",
-          "activity", "restart:rollback", "activity",
-        ].slice(0, gate * 2));
+  test("a running task at expiry or polling limit is not interrupted", async () => {
+    for (const maxPolls of [1, 20]) {
+      const db = new Store();
+      const ports = worker(db);
+      ports.resume.observeTask = async () => db.observed = signal("running", db.row.version);
+      expect(await runRestartOnce(plan, approval, ports, { maxPolls, pollIntervalMs: 1 })).toMatchObject(blocked);
+      expect(await rollback(db)).toMatchObject(blocked);
+      expect(db.effects).toEqual(submitted);
+      expect(db.now).toBe(maxPolls === 1 ? 1 : approval.expiresAtMs);
+    }
+  });
+
+  test("standalone recovery rejects stale or contradictory terminal evidence", async () => {
+    for (const change of [
+      { priorVersion: 3 }, { resumeRef: "other" }, { resumeRef: undefined },
+      { kind: "not-delivered" }, { kind: "running" }, { attempt: { ...id, sessionID: "other" } },
+    ]) {
+      const db = await crashAfter("observed");
+      db.row = { ...db.row, state: { ...db.row.state, observation: { ...signal("completed"), ...change } } as JournalState };
+      expect(await rollback(db)).toMatchObject(blocked);
+      expect(db.effects).toEqual(submitted);
+    }
+  });
+});
+
+describe("exclusive config and recovery", () => {
+  test("only the absent, non-link direct slot can be installed", async () => {
+    for (const result of [
+      { kind: "exists" }, { kind: "unknown" }, { kind: "absent" },
+      { kind: "absent", path: "/other", nonLink: true },
+      { kind: "absent", path: file.createdPath, nonLink: false },
+    ]) {
+      const db = new Store();
+      const ports = worker(db);
+      ports.files.inspectTarget = async () => result as never;
+      expect(await run(db, ports)).toMatchObject(blocked);
+      expect(db.effects).toEqual([]);
+    }
+  });
+
+  test("wrong-slot or uncertain creation can neither restart nor authorize deletion", async () => {
+    for (const result of [
+      undefined, { kind: "created" }, { ...file, createdPath: "/other" },
+      { ...file, contentDigest: "e".repeat(64) }, { ...file, nonLink: false },
+      { ...file, exclusive: false }, { ...file, regular: false }, { ...file, fileID: "" },
+    ]) {
+      const db = new Store();
+      const ports = worker(db);
+      const install = ports.files.install;
+      ports.files.install = async scope => {
+        await install(scope);
+        if (!result) throw Error("unknown write");
+        return result as never;
+      };
+      expect(await run(db, ports)).toMatchObject({ ...blocked, installed: true, recoveryInfo: { installUncertain: true } });
+      expect(db.row.state.phase).toBe("installing");
+      expect(await rollback(db)).toMatchObject(blocked);
+      expect(db.effects).toEqual(["install"]);
+    }
+  });
+
+  test("synthetic caller claims, wrong plan, wrong-slot and uncertain worker records are not authority", async () => {
+    const db = await crashAfter("installed");
+    expect(await rollbackRestart(plan, { ...db.row, createdPath: "/other" } as never, worker(db))).toMatchObject(blocked);
+    expect(await rollbackRestart({ ...plan, worktree: "/other" }, executionID, worker(db))).toMatchObject(blocked);
+    expect(await rollbackRestart(plan, "other", worker(db))).toMatchObject(blocked);
+    for (const change of [
+      { file: { ...file, createdPath: "/other" } }, { file: { ...file, nonLink: false } },
+      { file: { ...file, contentDigest: "f".repeat(64) } }, { installUncertain: true },
+      { phase: "installed", delivery: "none" },
+    ]) {
+      db.row = { ...db.row, state: { phase: "installed", file, ...change } as JournalState };
+      expect(await rollback(db)).toMatchObject(blocked);
+    }
+    expect(db.effects).toEqual(["install"]);
+  });
+
+  test("same-content replacement, links and byte changes block both rollback paths", async () => {
+    for (const change of [{ fileID: "replacement" }, { nonLink: false }, { contentDigest: "e".repeat(64) }]) {
+      const db = new Store();
+      db.hook = event => {
+        if (event === "committed:observed") db.slot = { ...file, ...change } as CreatedFile;
+      };
+      expect(await run(db)).toMatchObject({ ...blocked, code: "EXTERNAL_MODIFICATION" });
+      expect(await rollback(db)).toMatchObject(blocked);
+      expect(db.effects).toEqual(submitted);
+    }
+    const db = await crashAfter("installed");
+    db.hook = event => { if (event === "remove") db.slot = { ...file, fileID: "race" }; };
+    expect(await rollback(db)).toMatchObject({ ...blocked, rolledBack: false });
+    expect(db.slot?.fileID).toBe("race");
+  });
+
+  test("file replacement during durable pending blocks dispatch", async () => {
+    const db = new Store();
+    db.hook = event => {
+      if (event === "committed:pending") db.slot = { ...file, fileID: "replacement" };
+    };
+    expect(await run(db)).toMatchObject({ ...blocked, code: "EXTERNAL_MODIFICATION" });
+    expect(await rollback(db)).toMatchObject(blocked);
+    expect(db.effects).toEqual(beforeDispatch);
+  });
+
+  test("restart, authorization and package failures withdraw without dispatch", async () => {
+    for (const phase of ["restart", "authorization", "load"]) {
+      const db = new Store();
+      const ports = worker(db);
+      if (phase === "restart") ports.restart.restartTarget = async (_, mode) => ({
+        kind: mode === "install" ? "failed" : "ok",
+      });
+      if (phase === "authorization") ports.desktop.awaitAuthorization = async () => ({ kind: "blocked" });
+      if (phase === "load") {
+        const load = ports.plugin.verifyLoaded;
+        ports.plugin.verifyLoaded = async scope => ({ ...await load(scope), packageOrigin: "/other" });
+      }
+      expect(await run(db, ports)).toMatchObject({ status: "failed", recovered: true, rolledBack: true });
+      expect(db.effects).not.toContain("resume");
+      expect(db.effects).toContain("remove");
+      expect(db.effects).toContain("revoke");
+      expect(db.calls).toContain("confirm");
+    }
+  });
+
+  test("revocation and independent app/service/session/absence/baseline evidence are mandatory", async () => {
+    for (const key of ["trust", "absent", ...Object.keys(confirmation)]) {
+      const db = new Store();
+      const ports = worker(db);
+      if (key === "trust") ports.trust.revokeAndConfirm = async () => ({ kind: "not-confirmed" });
+      else if (key === "absent") db.hook = event => { if (event === "revoke") db.slot = file; };
+      else ports.recovery.confirm = async () => ({
+        ...confirmation, [key]: typeof confirmation[key as keyof Confirmation] === "boolean" ? false : "other",
+      });
+      expect(await run(db, ports)).toMatchObject({ ...blocked, stage: "rollback", rolledBack: true });
+      expect(db.row.state.phase).toBe("reverting");
+      expect(await rollback(db)).toMatchObject(blocked);
+    }
+  });
+});
+
+describe("last-await guards and windows", () => {
+  for (const activity of [busy, { target: "unknown", otherActive: false }, { target: "idle", otherActive: true },
+    { target: "idle", otherActive: "unknown" }, {}] as ActivitySnapshot[]) {
+    test(`activity ${JSON.stringify(activity)} blocks even after worker waits`, async () => {
+      for (const [event, expected] of [
+        ["activity", []], ["committed:installing", []], ["read:installed", ["install"]],
+        ["restart:install", ["install", "restart:install"]], ["load", beforeDispatch],
+        ["committed:pending", beforeDispatch], ["read:pending", beforeDispatch],
+        ["read:reverting", submitted], ["remove", [...submitted, "remove"]],
+        ["restart:rollback", [...submitted, "remove", "restart:rollback"]],
+      ] as const) {
+        const db = new Store();
+        db.hook = name => { if (name === event) db.activity = activity; };
+        expect(await run(db)).toMatchObject(blocked);
+        expect(db.effects).toEqual([...expected]);
       }
     });
   }
 
-  test("the recovery deadline itself is inclusive", async () => {
-    const plan = makePlan();
-    const fake = makePorts();
-    fake.state.now = plan.recoveryDeadlineMs;
-    expect(await rollbackRestart(plan, makeRecoveryInfo(plan), fake.ports))
-      .toMatchObject({ status: "rolled-back", recovered: true });
-  });
-
-  test("a late busy response retains the activity error", async () => {
-    const plan = makePlan();
-    const fake = makePorts({
-      activity() {
-        fake.state.now = plan.recoveryDeadlineMs + 1;
-        return { target: "busy", otherActive: false };
-      },
-    });
-    expect(await rollbackRestart(plan, makeRecoveryInfo(plan), fake.ports))
-      .toMatchObject({ code: "ROLLBACK_BLOCKED_ACTIVITY", recovered: false });
-    expect(fake.calls).toEqual(["recovery", "activity"]);
-  });
-
-  for (const installFails of [false, true]) {
-    test(`late trust receipt cannot prove recovery (install failure: ${installFails})`, async () => {
-      const plan = makePlan();
-      for (const confirmed of [true, false]) {
-        const fake = makePorts({
-          restart: ({ phase }) => ({ kind: installFails && phase === "install" ? "failed" : "ok" }),
-          trust: { kind: confirmed ? "revoked-confirmed" : "not-confirmed" },
-        });
-        const revoke = fake.ports.trust.revokeAndConfirm;
-        fake.ports.trust.revokeAndConfirm = async (input) => {
-          const result = await revoke(input);
-          fake.state.now = plan.recoveryDeadlineMs + 1;
-          return result;
+  test("lock or pending-revert drift during the final activity await fences dispatch and rollback", async () => {
+    for (const phase of ["pending", "reverting"]) {
+      for (const drift of ["lock", "pending"]) {
+        const db = new Store();
+        db.hook = event => {
+          if (event === "activity" && db.row.state.phase === phase) {
+            if (drift === "lock") db.held.lockRef = "other";
+            else db.pendingRevert = false;
+          }
         };
-        expect(await runRestartOnce(plan, makeApproval(plan), fake.ports)).toMatchObject({
-          status: "failed", stage: "rollback", rolledBack: true, recovered: false,
-          code: confirmed ? "ROLLBACK_WINDOW_EXPIRED" : "ROLLBACK_TRUST_UNCONFIRMED",
-          recoveryInfo: { createdPath: CREATED_PATH },
-        });
-        expect(fake.count("observe")).toBe(installFails ? 0 : 1);
-        expect(fake.count("trust")).toBe(1);
+        expect(await run(db)).toMatchObject(blocked);
+        expect(await rollback(db)).toMatchObject(blocked);
+        expect(db.effects).toEqual(phase === "pending" ? beforeDispatch : submitted);
       }
-    });
-  }
+    }
+  });
 
-  test("standalone rollback re-checks activity before trust revocation", async () => {
-    const fake = makePorts({
-      // Gates: start, pre-remove, pre-restart idle; pre-revoke busy.
-      activity: (n) =>
-        n >= 4 ? { target: "busy", otherActive: false } : { target: "idle", otherActive: false },
-    });
-    const plan = makePlan();
-    const result = await rollbackRestart(plan, makeRecoveryInfo(plan), fake.ports);
-    expect(result.status).toBe("failed");
-    if (result.status !== "failed") return;
-    expect(result.code).toBe("ROLLBACK_BLOCKED_ACTIVITY");
-    expect(result.rolledBack).toBe(true);
-    expect(result.recovered).toBe(false);
-    expect(fake.count("remove")).toBe(1);
-    expect(fake.count("restart:rollback")).toBe(1);
-    expect(fake.count("trust")).toBe(0);
+  test("expired approval, task, rollback or nonfinite time fails closed after slow calls", async () => {
+    for (const t of [9, 10, 21, NaN]) {
+      for (const [event, expected] of [
+        ["activity", []], ["committed:installing", []], ["install", ["install"]],
+        ["restart:install", ["install", "restart:install"]], ["authorize", beforeDispatch],
+        ["load", beforeDispatch], ["read:pending", beforeDispatch], ["resume", submitted], ["observe", submitted],
+      ] as const) {
+        const db = new Store();
+        if (t === 10) db.row = { ...db.row, approval: { ...approval, expiresAtMs: 12 } };
+        db.hook = name => { if (name === event) db.now = t; };
+        const result = await run(db);
+        expect(result).toMatchObject(blocked);
+        expect(db.effects).toEqual([...expected]);
+        if (event === "install") expect(result.recoveryInfo?.createdFile).toEqual(file);
+        if (event === "authorize") expect(db.calls).not.toContain("load");
+        if (event === "resume") {
+          expect(db.calls).not.toContain("observe");
+          expect(db.row.state.phase).toBe("pending");
+          expect(result.recoveryInfo?.receipt).toEqual(receipt);
+        }
+        if (event === "resume" || event === "observe") expect(await rollback(db)).toMatchObject(blocked);
+      }
+    }
+  });
+
+  test("late failure and completion are both nonterminal for the worker", async () => {
+    for (const kind of ["failed", "completed"] as const) {
+      const db = new Store();
+      const ports = worker(db);
+      ports.resume.observeTask = async () => {
+        db.now = approval.expiresAtMs;
+        return signal(kind);
+      };
+      expect(await run(db, ports)).toMatchObject({ ...blocked, code: "APPROVAL_EXPIRED" });
+      expect(db.row.state.phase).toBe("accepted");
+      expect(await rollback(db)).toMatchObject(blocked);
+      expect(db.effects).toEqual(submitted);
+    }
+  });
+
+  test("rollback deadline is inclusive, separate withdrawal approval expiry is exclusive", async () => {
+    const db = await crashAfter("installed");
+    db.now = plan.recoveryDeadlineMs;
+    expect(await rollback(db)).toMatchObject({ status: "rolled-back", recovered: true });
+    const expired = await crashAfter("installed");
+    expired.row = { ...expired.row, approval: { ...approval, rollback: { ...approval.rollback, expiresAtMs: 15 } } };
+    expired.now = 15;
+    expect(await rollback(expired)).toMatchObject({ ...blocked, code: "ROLLBACK_WINDOW_EXPIRED" });
+    expect(expired.effects).toEqual(["install"]);
+  });
+
+  test("late removal, restart, trust, confirmation and final worker waits never report recovery", async () => {
+    for (const t of [21, NaN]) {
+      for (const [event, count] of [
+        ["read:installed", 0], ["read:reverting", 0], ["remove", 1], ["restart:rollback", 2],
+        ["revoke", 3], ["confirm", 3], ["committed:recovered", 3], ["read:recovered", 3],
+      ] as const) {
+        const db = await crashAfter("installed");
+        db.hook = name => { if (name === event) db.now = t; };
+        expect(await rollback(db)).toMatchObject({
+          ...blocked, code: "ROLLBACK_WINDOW_EXPIRED", rolledBack: count > 0,
+        });
+        expect(db.effects).toEqual(["install", ...reversed.slice(0, count)]);
+      }
+    }
   });
 });
 

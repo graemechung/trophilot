@@ -1,107 +1,17 @@
 /**
- * Offline restart / resume orchestration state machine.
- *
- * This module is the reusable core for `scripts/restart.ts`. It performs
- * NO host, desktop, filesystem, process or service I/O itself: every side
- * effect goes through the explicitly injected narrow ports below, which a
- * future host wiring (reviewed and approved separately) must supply.
- * There is intentionally no default/live port implementation here, so
- * importing this module cannot restart anything, approve anything, or
- * fabricate a success.
- *
- * Safety invariants:
- * - Approval is bound to a plan digest covering the package digest,
- *   app/bundle/cli/worktree target, session, task, authorization channel
- *   and both deadlines. Any mismatch stops before any port side effect.
- * - The execution ID is consumed exactly once through the injected
- *   ledger, after binding/deadline validation and before any mutation.
- *   A replay is rejected without touching the target again.
- * - Deadlines and activity are re-checked immediately before every
- *   mutation (install, restart, authorization wait, resume, and each
- *   rollback step: remove, restart, trust revocation), and deadlines
- *   are re-judged after every long-running port call returns. A busy
- *   target is never restart-interrupted. Busy, unknown, malformed or
- *   other-active states stop the run; only an idle target with no
- *   other active session (and no unknown other-session state) is
- *   mutated.
- * - Installation is allowed only after the independent recovery worker
- *   is *confirmed ready* (started, holding the unique write lock, with
- *   its recovery record persisted). "Submitted" is not readiness.
- * - Resume happens at most once. An unknown/lost resume receipt is
- *   never retried blindly. After a successful resume the task is never
- *   interrupted immediately: the machine waits for a completion
- *   signal or the task deadline. A completion arriving after the task
- *   deadline is not a success. On timely completion the run still
- *   defaults to rollback inside the recovery window, and only a
- *   confirmed recovery may be reported as final success. A blocked
- *   rollback, whether it follows a timely completion or a failure of the
- *   main flow, is reported as a failure with stage `rollback`,
- *   `recovered: false` and `recoveryInfo` retained.
- * - An install that throws or returns a malformed receipt is an
- *   uncertain write: it is never assumed side-effect-free and never
- *   blindly deleted (only an explicit conflict/failed receipt, which
- *   contractually creates nothing, counts as known-empty).
- * - Rollback removes only the file this run created and only while its
- *   content digest is unchanged. External modification, a newly active
- *   other session, an expired recovery window, or unprovable trust
- *   revocation all stop rollback and retain recovery information;
- *   "recovered" is claimed only when revocation is confirmed.
- *   Standalone rollback additionally requires the persisted recovery
- *   record to match the plan digest and the recovery worker to be
- *   re-confirmed ready holding its lock.
- * - Rollback window: after every successful activity probe the clock is
- *   re-judged before the next step (digest read, removal, rollback restart,
- *   trust revocation). A non-finite clock or a time past the recovery
- *   deadline returns `ROLLBACK_WINDOW_EXPIRED` and starts no further
- *   operation. The recovery deadline instant itself is still inside the
- *   window; the task and approval deadlines are exceeded once reached.
- *   `rolledBack` is false until removal is confirmed and true afterwards.
- *   An activity refusal or failed probe keeps its own code. A trust
- *   exception or missing confirmation stays `ROLLBACK_TRUST_UNCONFIRMED`;
- *   only a successful revocation receipt triggers the final window
- *   re-check, so a late confirmation is never `recovered`. An operation
- *   already issued is judged by its receipt; it is never reported as
- *   cancelled.
- *
- * Live-acceptance boundaries for any future port wiring (no live port and
- * no persistent execution-ID ledger exists in this repository, see
- * `createInMemoryExecutionLedger`; the checks below cannot be replaced by
- * an offline result):
- * - Four digests are distinct and never interchangeable: the review
- *   manifest digest (bound to the listed plugin files), the desktop
- *   application's approval hash (the application's own digest of the file
- *   it approved), the `.tgz` archive SHA-256 recorded by
- *   `scripts/restart.ts`, and the plan digest above.
- * - An external app/service/session restart worker is not an
- *   implementation of these ports. Use it only within its verified
- *   capabilities, after the read-only plan passed, the exact rollout was
- *   approved and every gate here is proven; otherwise stop. Never delegate
- *   install, trust revocation or rollback to a restart-only worker: its
- *   lock, sealed plan and stable resume ID do not prove that the deadline
- *   window, revocation or rollback contracts ran.
- * - No operation while another session is active, and no flag or setting
- *   relaxes this. Never substitute a global `location.reload` for the
- *   single-project reload, and never call a service `stop` that may kill it
- *   forcefully.
- * - Install only an exclusively newly created project config. An existing
- *   file, a link, another active session or unknown state stops the run.
- *   Before installation the independent recovery process must already hold
- *   the unique write lock and have persisted its record; submitting a start
- *   request is not proof that recovery exists.
- * - Before a revert, verify identity and content are unchanged; after it,
- *   separately verify the app, the service, the original session and plugin
- *   recovery.
- * - Before the single continuation with a stable ID (`session.synthetic`),
- *   submitted to the ORIGINAL session only and never to a new or substitute
- *   session, probe the pending-revert state and confirm through a project
- *   probe that the exact package is loaded. Submit at most once; never retry
- *   blindly on an unknown receipt. An enqueue or delivery receipt is not task
- *   completion, and worker health is not plugin behaviour.
- * - Ports never inspect credentials or unrelated sessions and never retain
- *   prompts, raw quota or raw logs.
+ * Offline protocol only. No worker, persistence, host, desktop or file adapter
+ * is provided. A preview is NOT an execution plan. A future live adapter needs
+ * separate review, read-only discovery, explicit rollout, restart, trust and
+ * rollback authority, and independently verified recovery outside the session.
+ * A restart-only helper cannot implement recovery. Never use global reload,
+ * forceful stop, activity overrides, substitute sessions or blind retries.
+ * Ports must not inspect credentials or retain prompts, raw quota or logs.
  */
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { z } from "zod";
 
+/** The offline CLI can preview an archive without knowing its execution scope. */
 export interface RestartPlan {
   readonly sessionID: string;
   readonly appName: string;
@@ -117,268 +27,62 @@ export interface RestartPlan {
   readonly recoveryDeadlineMs: number;
 }
 
-export interface ApprovalBinding {
-  readonly executionID: string;
-  readonly planDigest: string;
-  readonly expiresAtMs: number;
+const ref = z.string().min(1).refine(s => s === s.trim() && !/[\x00-\x1f\x7f]/.test(s));
+const digest = z.string().regex(/^[0-9a-f]{64}$/);
+const path = ref.refine(s => s.startsWith("/") && !s.includes("\\") &&
+  s.slice(1).split("/").every(part => part !== "" && part !== "." && part !== ".."));
+const packageName = ref.regex(/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/);
+const effects = z.tuple([
+  z.literal("install"), z.literal("restart"), z.literal("authorize"), z.literal("resume"),
+  z.literal("remove"), z.literal("rollback-restart"), z.literal("revoke"),
+]).readonly();
+
+// The archive, reviewed manifest, desktop approval hash, config bytes and
+// plan digest are distinct bindings; none substitutes for another.
+const executionPlan = z.strictObject({
+  sessionID: ref, appName: ref, appBundleID: ref, cliRef: ref, worktree: path,
+  packageDigest: digest, packageName, packageVersion: ref, taskRef: ref,
+  authorizationChannelRef: ref.refine(s => s !== "unconfirmed"),
+  taskDeadlineMs: z.int(), recoveryDeadlineMs: z.int(),
+  serviceRef: ref, packageOrigin: path, manifestDigest: digest,
+  desktopApprovalHash: digest, configDigest: digest, baselineRef: ref, effects,
+}).refine(p => p.taskDeadlineMs < p.recoveryDeadlineMs).readonly();
+export type ExecutionPlan = z.infer<typeof executionPlan>;
+
+const grant = z.strictObject({
+  executionID: ref, planDigest: digest, approvalRef: ref, expiresAtMs: z.int(),
+});
+const binding = grant.extend({ rollback: grant.readonly() }).refine(a =>
+  a.rollback.executionID === a.executionID && a.rollback.planDigest === a.planDigest &&
+  a.rollback.approvalRef !== a.approvalRef
+).readonly();
+export type ApprovalBinding = z.infer<typeof binding>;
+
+export function validatePlan(plan: RestartPlan): string[] {
+  if (!plan || typeof plan !== "object") return ["plan-missing"];
+  const issues: string[] = [];
+  for (const field of [
+    "sessionID", "appName", "appBundleID", "cliRef", "worktree", "taskRef", "authorizationChannelRef",
+  ] as const) {
+    if (!ref.safeParse(plan[field]).success) issues.push(`${field}-missing`);
+  }
+  if (!digest.safeParse(plan.packageDigest).success) issues.push("packageDigest-invalid");
+  if (!packageName.optional().safeParse(plan.packageName).success) issues.push("packageName-invalid");
+  if (!ref.optional().safeParse(plan.packageVersion).success) issues.push("packageVersion-invalid");
+  if (!Number.isSafeInteger(plan.taskDeadlineMs) || !Number.isSafeInteger(plan.recoveryDeadlineMs)) {
+    issues.push("deadline-invalid");
+  } else if (plan.recoveryDeadlineMs <= plan.taskDeadlineMs) {
+    issues.push("recoveryDeadline-not-after-taskDeadline");
+  }
+  return issues;
 }
 
-export interface ClockPort {
-  nowMs(): number;
-  sleepMs(ms: number): Promise<void>;
+function hash(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
-export interface ActivitySnapshot {
-  readonly target: "idle" | "busy" | "unknown";
-  readonly otherActive: boolean | "unknown";
-}
-
-export interface ActivityPort {
-  check(input: { readonly sessionID: string }): Promise<ActivitySnapshot>;
-}
-
-export type RecoveryReadiness =
-  | {
-      readonly kind: "ready";
-      readonly workerRef: string;
-      readonly lockRef: string;
-      readonly recordRef: string;
-    }
-  | { readonly kind: "submitted" }
-  | { readonly kind: "not-ready"; readonly reasonCode?: string };
-
-export interface RecoveryPort {
-  ensureReady(input: {
-    readonly sessionID: string;
-    readonly worktree: string;
-    readonly executionID: string;
-  }): Promise<RecoveryReadiness>;
-}
-
-export type FileInspection =
-  | { readonly kind: "absent" }
-  | { readonly kind: "exists" }
-  | { readonly kind: "unknown" };
-
-export type FileInstallResult =
-  | { readonly kind: "created"; readonly createdPath: string; readonly contentDigest: string }
-  | { readonly kind: "conflict" }
-  | { readonly kind: "failed"; readonly reasonCode?: string };
-
-export type CreatedDigestResult =
-  | { readonly kind: "ok"; readonly digest: string }
-  | { readonly kind: "missing" }
-  | { readonly kind: "unknown" };
-
-export type FileRemoveResult =
-  | { readonly kind: "removed" }
-  | { readonly kind: "changed" }
-  | { readonly kind: "failed"; readonly reasonCode?: string };
-
-export interface FilePort {
-  inspectTarget(input: { readonly worktree: string }): Promise<FileInspection>;
-  install(input: {
-    readonly worktree: string;
-    readonly packageDigest: string;
-  }): Promise<FileInstallResult>;
-  readCreatedDigest(input: { readonly createdPath: string }): Promise<CreatedDigestResult>;
-  removeCreated(input: {
-    readonly createdPath: string;
-    readonly expectedDigest: string;
-  }): Promise<FileRemoveResult>;
-}
-
-export interface RestartPort {
-  restartTarget(input: {
-    readonly appName: string;
-    readonly appBundleID: string;
-    readonly cliRef: string;
-    readonly worktree: string;
-    readonly phase: "install" | "rollback";
-  }): Promise<{ readonly kind: "ok" } | { readonly kind: "failed"; readonly reasonCode?: string }>;
-}
-
-export interface DesktopPort {
-  awaitAuthorization(input: {
-    readonly appName: string;
-    readonly appBundleID: string;
-    readonly packageDigest: string;
-    readonly authorizationChannelRef: string;
-  }): Promise<{ readonly kind: "approved" } | { readonly kind: "blocked" } | { readonly kind: "unknown" }>;
-}
-
-export interface PluginVerifyPort {
-  verifyLoaded(input: {
-    readonly sessionID: string;
-    readonly packageDigest: string;
-  }): Promise<
-    | { readonly kind: "loaded"; readonly packageDigest: string }
-    | { readonly kind: "not-loaded" }
-    | { readonly kind: "unknown" }
-  >;
-}
-
-export interface ResumePort {
-  resumeOnce(input: {
-    readonly sessionID: string;
-    readonly taskRef: string;
-    readonly executionID: string;
-  }): Promise<
-    | { readonly kind: "accepted"; readonly resumeRef: string }
-    | { readonly kind: "already-running" }
-    | { readonly kind: "unknown" }
-    | { readonly kind: "failed"; readonly reasonCode?: string }
-  >;
-  observeTask(input: {
-    readonly sessionID: string;
-    readonly taskRef: string;
-  }): Promise<{ readonly kind: "running" | "completed" | "failed" | "unknown" }>;
-}
-
-export interface TrustPort {
-  revokeAndConfirm(input: {
-    readonly packageDigest: string;
-    readonly worktree: string;
-  }): Promise<{ readonly kind: "revoked-confirmed" } | { readonly kind: "not-confirmed" }>;
-}
-
-export interface ExecutionLedgerPort {
-  /** Returns true only for the first consumption of this execution ID. */
-  tryConsume(input: {
-    readonly executionID: string;
-    readonly planDigest: string;
-  }): Promise<boolean>;
-}
-
-export interface RestartPorts {
-  readonly clock: ClockPort;
-  readonly activity: ActivityPort;
-  readonly recovery: RecoveryPort;
-  readonly files: FilePort;
-  readonly restart: RestartPort;
-  readonly desktop: DesktopPort;
-  readonly plugin: PluginVerifyPort;
-  readonly resume: ResumePort;
-  readonly trust: TrustPort;
-  readonly ledger: ExecutionLedgerPort;
-}
-
-export interface RunRestartOptions {
-  readonly pollIntervalMs?: number;
-  readonly maxPolls?: number;
-}
-
-export interface RecoveryInfo {
-  readonly executionID: string;
-  readonly planDigest: string;
-  readonly sessionID: string;
-  readonly worktree: string;
-  readonly createdPath: string | null;
-  readonly installedDigest: string | null;
-  readonly workerRef: string | null;
-  readonly lockRef: string | null;
-  readonly recordRef: string | null;
-  readonly recoveryDeadlineMs: number;
-  readonly stage: string;
-  /** True when the install write outcome could not be determined. */
-  readonly installUncertain?: boolean;
-}
-
-export type RestartStage =
-  | "validation"
-  | "approval"
-  | "activity"
-  | "recovery-readiness"
-  | "install"
-  | "restart"
-  | "desktop-authorization"
-  | "plugin-load"
-  | "resume"
-  | "task-wait"
-  | "rollback";
-
-export type RestartFailureCode =
-  | "PLAN_INVALID"
-  | "APPROVAL_BINDING_MISMATCH"
-  | "APPROVAL_EXPIRED"
-  | "TASK_DEADLINE_EXCEEDED"
-  | "DUPLICATE_EXECUTION"
-  | "ACTIVITY_BUSY"
-  | "ACTIVITY_UNKNOWN"
-  | "OTHER_ACTIVE_SESSIONS"
-  | "RECOVERY_NOT_READY"
-  | "INSTALL_CONFLICT"
-  | "INSTALL_FAILED"
-  | "RESTART_FAILED"
-  | "DESKTOP_AUTHORIZATION_BLOCKED"
-  | "PLUGIN_LOAD_UNCONFIRMED"
-  | "RESUME_RECEIPT_UNKNOWN"
-  | "RESUME_FAILED"
-  | "TASK_FAILED"
-  | "TASK_OBSERVATION_UNKNOWN"
-  | "EXTERNAL_MODIFICATION"
-  | "ROLLBACK_WINDOW_EXPIRED"
-  | "ROLLBACK_BLOCKED_ACTIVITY"
-  | "ROLLBACK_FAILED"
-  | "ROLLBACK_TRUST_UNCONFIRMED"
-  | "PORT_UNAVAILABLE";
-
-export type RestartResult =
-  | {
-      readonly status: "succeeded";
-      readonly executionID: string;
-      readonly planDigest: string;
-      readonly packageDigest: string;
-      readonly resume: "resumed" | "already-running";
-      readonly rolledBack: true;
-      readonly recovered: true;
-      readonly finishedAtMs: number;
-      readonly recoveryInfo: RecoveryInfo;
-    }
-  | {
-      readonly status: "failed";
-      readonly executionID: string | null;
-      readonly planDigest: string | null;
-      readonly stage: RestartStage;
-      readonly code: RestartFailureCode;
-      readonly finishedAtMs: number;
-      readonly installed: boolean;
-      readonly rolledBack: boolean;
-      readonly recovered: boolean;
-      readonly recoveryInfo: RecoveryInfo | null;
-    };
-
-export type RollbackResult =
-  | {
-      readonly status: "rolled-back";
-      readonly executionID: string;
-      readonly recovered: true;
-      readonly finishedAtMs: number;
-      readonly recoveryInfo: RecoveryInfo;
-    }
-  | {
-      readonly status: "failed";
-      readonly executionID: string;
-      readonly stage: "rollback";
-      readonly code: RestartFailureCode;
-      readonly finishedAtMs: number;
-      readonly rolledBack: boolean;
-      readonly recovered: boolean;
-      readonly recoveryInfo: RecoveryInfo;
-    };
-
-const DIGEST_RE = /^[0-9a-f]{64}$/;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-function nonEmptyString(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value : null;
-}
-
-export function computePlanDigest(plan: RestartPlan): string {
-  const canonical = {
+export function computePlanDigest(plan: RestartPlan | ExecutionPlan): string {
+  return hash({
     appBundleID: plan.appBundleID,
     appName: plan.appName,
     authorizationChannelRef: plan.authorizationChannelRef,
@@ -391,715 +95,531 @@ export function computePlanDigest(plan: RestartPlan): string {
     taskDeadlineMs: plan.taskDeadlineMs,
     taskRef: plan.taskRef,
     worktree: plan.worktree,
-  };
-  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+    ...("serviceRef" in plan ? {
+      serviceRef: plan.serviceRef, packageOrigin: plan.packageOrigin,
+      manifestDigest: plan.manifestDigest, desktopApprovalHash: plan.desktopApprovalHash,
+      configDigest: plan.configDigest, baselineRef: plan.baselineRef, effects: plan.effects,
+    } : {}),
+  });
 }
 
-export function validatePlan(plan: RestartPlan): string[] {
-  if (!isRecord(plan)) return ["plan-missing"];
-  const issues: string[] = [];
-  for (const field of [
-    "sessionID",
-    "appName",
-    "appBundleID",
-    "cliRef",
-    "worktree",
-    "taskRef",
-    "authorizationChannelRef",
-  ] as const) {
-    if (!nonEmptyString(plan[field])) issues.push(`${field}-missing`);
-  }
-  if (typeof plan.packageDigest !== "string" || !DIGEST_RE.test(plan.packageDigest)) {
-    issues.push("packageDigest-invalid");
-  }
-  if (!Number.isFinite(plan.taskDeadlineMs) || !Number.isFinite(plan.recoveryDeadlineMs)) {
-    issues.push("deadline-invalid");
-  } else if (plan.recoveryDeadlineMs <= plan.taskDeadlineMs) {
-    issues.push("recoveryDeadline-not-after-taskDeadline");
-  }
-  return issues;
+const owner = z.strictObject({ workerRef: ref, lockRef: ref, recordRef: ref }).readonly();
+const created = z.strictObject({
+  kind: z.literal("created"), createdPath: path, fileID: ref, contentDigest: digest,
+  exclusive: z.literal(true), regular: z.literal(true), nonLink: z.literal(true),
+}).readonly();
+export type CreatedFile = z.infer<typeof created>;
+
+const attempt = z.strictObject({
+  executionID: ref, operationID: digest, attemptID: ref, sessionID: ref, taskRef: ref,
+}).readonly();
+export type Attempt = z.infer<typeof attempt>;
+const receipt = z.strictObject({
+  kind: z.literal("accepted"), attempt, resumeRef: ref,
+}).readonly();
+export type ResumeReceipt = z.infer<typeof receipt>;
+const observation = z.strictObject({
+  kind: z.enum(["running", "completed", "failed"]),
+  attempt, resumeRef: ref, priorVersion: z.int().nonnegative(),
+}).readonly();
+export type TaskObservation = z.infer<typeof observation>;
+
+// There is no transition from possible delivery back to "not delivered".
+// Every observation is fresh for one specific journal revision, including
+// repeated running observations. Reverting consumes the proof exactly once.
+const installed = z.strictObject({ phase: z.literal("installed"), file: created }).readonly();
+const observed = z.strictObject({
+  phase: z.literal("observed"), file: created, receipt, observation,
+}).readonly();
+const proof = z.union([installed, observed]);
+const state = z.discriminatedUnion("phase", [
+  z.strictObject({ phase: z.literal("ready") }).readonly(),
+  z.strictObject({ phase: z.literal("installing") }).readonly(),
+  installed,
+  z.strictObject({ phase: z.literal("pending"), file: created, attempt }).readonly(),
+  z.strictObject({ phase: z.literal("accepted"), file: created, receipt }).readonly(),
+  observed,
+  z.strictObject({ phase: z.literal("reverting"), proof }).readonly(),
+  z.strictObject({ phase: z.literal("recovered"), proof }).readonly(),
+]);
+export type JournalState = z.infer<typeof state>;
+const record = z.strictObject({
+  approval: binding, owner, version: z.int().nonnegative(), state,
+}).readonly();
+export type JournalRecord = z.infer<typeof record>;
+const snapshot = z.strictObject({
+  record, held: owner, pendingRevert: z.boolean(),
+}).readonly();
+
+/**
+ * Independent worker contract, not an in-process replay cache:
+ * - Pre-provision one durable ready/v0 record per globally unique execution,
+ *   after verifying both grants and sealing the full plan and absent baseline.
+ *   Never recreate/reset a consumed ID. Losing the journal or lock is fatal.
+ * - read is linearizable by ID alone; held is the current exclusive lease,
+ *   not the persisted owner's claim. Revisions and lock generations never
+ *   repeat. isCurrent synchronously fences the final activity await against
+ *   that same exact record, live lease and pending-revert status.
+ * - CAS must reject stale versions, changed owner/grants, missing pending
+ *   revert, expired authority, invalid edges and unverified evidence. Commit
+ *   version+1 durably BEFORE acknowledging. The worker verifies exclusive file
+ *   ownership and correlated service evidence; only it may reconcile lost
+ *   acknowledgments, along the same forward-only edges, never by resending.
+ *   A missing receipt remains pending until independently established.
+ */
+export interface WorkerJournal {
+  read(executionID: string): Promise<z.infer<typeof snapshot> | null>;
+  isCurrent(expected: JournalRecord): boolean;
+  compareAndSet(expected: JournalRecord, next: JournalState): Promise<boolean>;
+}
+
+export interface ActivitySnapshot {
+  readonly target: "idle" | "busy" | "unknown";
+  readonly otherActive: boolean | "unknown";
+}
+
+interface Scope {
+  readonly plan: ExecutionPlan;
+  readonly record: JournalRecord;
+}
+
+export interface Confirmation {
+  readonly appName: string;
+  readonly appBundleID: string;
+  readonly cliRef: string;
+  readonly appHealthy: boolean;
+  readonly serviceRef: string;
+  readonly serviceHealthy: boolean;
+  readonly worktree: string;
+  readonly sessionID: string;
+  readonly originalSessionRestored: boolean;
+  readonly candidateAbsent: boolean;
+  readonly baselineRef: string;
+  readonly baselineRestored: boolean;
 }
 
 /**
- * In-memory one-time ledger for synthetic tests and future wiring tests. It
- * is the only ledger in this repository: its record dies with the process,
- * so the once-only replay check is not persistent across processes or
- * restarts. A live wiring must supply a persistent ledger; none is wired.
+ * Effects must atomically enforce the supplied worker fence, idle activity,
+ * deadlines and exact scope at the point of action. No asynchronous preflight
+ * alone closes that race. File ports must exclude links (including ancestors
+ * and hard links), install exclusively into the absent direct slot, and
+ * compare identity AND bytes atomically with removal. fileID includes the
+ * file incarnation, not merely a path or content fingerprint. Restart,
+ * authorization and dispatch must also refuse a changed config.
  */
-export function createInMemoryExecutionLedger(): ExecutionLedgerPort {
-  const consumed = new Set<string>();
-  return {
-    async tryConsume(input) {
-      if (consumed.has(input.executionID)) return false;
-      consumed.add(input.executionID);
-      return true;
-    },
+export interface RestartPorts {
+  readonly journal: WorkerJournal;
+  readonly clock: { nowMs(): number; sleepMs(ms: number): Promise<void> };
+  readonly activity: { check(plan: ExecutionPlan): Promise<ActivitySnapshot> };
+  readonly files: {
+    inspectTarget(scope: Scope): Promise<
+      { kind: "absent"; path: string; nonLink: true } | { kind: "exists" | "unknown" }
+    >;
+    install(scope: Scope): Promise<CreatedFile | { kind: "conflict" | "failed" }>;
+    inspectCreated(scope: Scope): Promise<CreatedFile | { kind: "missing" | "unknown" }>;
+    removeCreated(scope: Scope, expected: CreatedFile): Promise<{ kind: "removed" | "changed" | "failed" }>;
   };
-}
-
-interface RunContext {
-  plan: RestartPlan;
-  planDigest: string;
-  executionID: string;
-  createdPath: string | null;
-  installedDigest: string | null;
-  installUncertain: boolean;
-  workerRef: string | null;
-  lockRef: string | null;
-  recordRef: string | null;
-}
-
-function recoveryInfoOf(ctx: RunContext, stage: string): RecoveryInfo {
-  return {
-    executionID: ctx.executionID,
-    planDigest: ctx.planDigest,
-    sessionID: ctx.plan.sessionID,
-    worktree: ctx.plan.worktree,
-    createdPath: ctx.createdPath,
-    installedDigest: ctx.installedDigest,
-    workerRef: ctx.workerRef,
-    lockRef: ctx.lockRef,
-    recordRef: ctx.recordRef,
-    recoveryDeadlineMs: ctx.plan.recoveryDeadlineMs,
-    stage,
-    installUncertain: ctx.installUncertain,
+  readonly restart: {
+    restartTarget(scope: Scope, phase: "install" | "rollback"): Promise<{ kind: "ok" | "failed" }>;
   };
+  readonly desktop: {
+    awaitAuthorization(scope: Scope): Promise<
+      { kind: "approved"; desktopApprovalHash: string } | { kind: "blocked" | "unknown" }
+    >;
+  };
+  readonly plugin: {
+    verifyLoaded(scope: Scope): Promise<
+      { kind: "loaded"; packageDigest: string; packageOrigin: string; manifestDigest: string;
+        packageName: string; packageVersion: string; serviceRef: string; sessionID: string }
+      | { kind: "not-loaded" | "unknown" }
+    >;
+  };
+  readonly resume: {
+    resumeOnce(scope: Scope, id: Attempt): Promise<ResumeReceipt | { kind: "unknown" | "failed" }>;
+    observeTask(scope: Scope, accepted: ResumeReceipt): Promise<TaskObservation | { kind: "unknown" }>;
+  };
+  readonly trust: {
+    revokeAndConfirm(scope: Scope): Promise<{ kind: "revoked-confirmed" | "not-confirmed" }>;
+  };
+  /** Independent baseline observation, not a restart or trust receipt. */
+  readonly recovery: { confirm(scope: Scope): Promise<Confirmation> };
 }
 
-interface RollbackOutcome {
+export interface RunRestartOptions {
+  readonly pollIntervalMs?: number;
+  readonly maxPolls?: number;
+}
+
+export type RestartStage =
+  | "validation" | "approval" | "activity" | "recovery-readiness" | "install"
+  | "restart" | "desktop-authorization" | "plugin-load" | "resume" | "task-wait" | "rollback";
+export type RestartFailureCode =
+  | "PLAN_INVALID" | "APPROVAL_BINDING_MISMATCH" | "APPROVAL_EXPIRED"
+  | "TASK_DEADLINE_EXCEEDED" | "DUPLICATE_EXECUTION" | "ACTIVITY_BUSY"
+  | "ACTIVITY_UNKNOWN" | "OTHER_ACTIVE_SESSIONS" | "RECOVERY_NOT_READY"
+  | "INSTALL_CONFLICT" | "INSTALL_FAILED" | "RESTART_FAILED"
+  | "DESKTOP_AUTHORIZATION_BLOCKED" | "PLUGIN_LOAD_UNCONFIRMED"
+  | "RESUME_RECEIPT_UNKNOWN" | "TASK_FAILED" | "TASK_OBSERVATION_UNKNOWN"
+  | "EXTERNAL_MODIFICATION" | "ROLLBACK_WINDOW_EXPIRED" | "ROLLBACK_BLOCKED_ACTIVITY"
+  | "ROLLBACK_FAILED" | "ROLLBACK_TRUST_UNCONFIRMED" | "PORT_UNAVAILABLE";
+
+/** Diagnostic snapshots only. Neither API accepts one as recovery authority. */
+export interface RecoveryInfo {
+  readonly record: JournalRecord;
+  readonly installUncertain: boolean;
+  readonly createdFile: CreatedFile | null;
+  readonly receipt: ResumeReceipt | null;
+}
+
+interface Result {
+  readonly executionID: string | null;
+  readonly planDigest: string | null;
+  readonly finishedAtMs: number;
   readonly rolledBack: boolean;
   readonly recovered: boolean;
-  readonly code?: RestartFailureCode;
+  readonly recoveryInfo: RecoveryInfo | null;
+}
+interface Failure extends Result {
+  readonly status: "failed";
+  readonly installed: boolean;
+  readonly stage: RestartStage;
+  readonly code: RestartFailureCode;
+}
+interface Recovered extends Result {
+  readonly executionID: string;
+  readonly planDigest: string;
+  readonly rolledBack: true;
+  readonly recovered: true;
+  readonly recoveryInfo: RecoveryInfo;
+}
+export type RestartResult = Failure | (Recovered & {
+  readonly status: "succeeded";
+  readonly packageDigest: string;
+  readonly resume: "resumed";
+});
+export type RollbackResult = Failure | (Recovered & { readonly status: "rolled-back" });
+
+class Stop extends Error {
+  constructor(readonly code: RestartFailureCode) { super(code); }
 }
 
-function parseActivity(value: unknown): ActivitySnapshot | null {
-  if (!isRecord(value)) return null;
-  const target = value["target"];
-  const otherActive = value["otherActive"];
-  if (target !== "idle" && target !== "busy" && target !== "unknown") return null;
-  if (otherActive !== true && otherActive !== false && otherActive !== "unknown") return null;
-  return { target, otherActive };
+function requireProof(ok: unknown, code: RestartFailureCode): asserts ok {
+  if (!ok) throw new Stop(code);
 }
 
-type GateResult =
-  | { readonly ok: true; readonly snapshot: ActivitySnapshot }
-  | { readonly ok: false; readonly code: RestartFailureCode };
-
-async function checkActivityGate(
-  ports: RestartPorts,
-  sessionID: string,
-): Promise<GateResult> {
-  let raw: unknown;
-  try {
-    raw = await ports.activity.check({ sessionID });
-  } catch {
-    return { ok: false, code: "ACTIVITY_UNKNOWN" };
-  }
-  const snapshot = parseActivity(raw);
-  if (!snapshot) return { ok: false, code: "ACTIVITY_UNKNOWN" };
-  if (snapshot.otherActive === true) return { ok: false, code: "OTHER_ACTIVE_SESSIONS" };
-  if (snapshot.otherActive === "unknown" || snapshot.target === "unknown") {
-    return { ok: false, code: "ACTIVITY_UNKNOWN" };
-  }
-  if (snapshot.target === "busy") return { ok: false, code: "ACTIVITY_BUSY" };
-  return { ok: true, snapshot };
+function parse<T>(schema: z.ZodType<T>, input: unknown, code: RestartFailureCode): T {
+  const result = schema.safeParse(input);
+  if (!result.success) throw new Stop(code);
+  return result.data;
 }
 
-async function rollbackInstalled(
-  ctx: RunContext,
-  ports: RestartPorts,
-): Promise<RollbackOutcome> {
-  if (!ctx.createdPath || !ctx.installedDigest) {
-    // No positively identified created file (e.g. an uncertain install
-    // write): never blind-delete and never claim recovery.
-    return { rolledBack: false, recovered: false, code: "ROLLBACK_FAILED" };
-  }
-  const createdPath = ctx.createdPath;
-  const installedDigest = ctx.installedDigest;
-  const recoveryExpired = (): boolean => {
-    const now = ports.clock.nowMs();
-    return !Number.isFinite(now) || now > ctx.plan.recoveryDeadlineMs;
-  };
-  const windowOutcome = (rolledBack: boolean): RollbackOutcome => ({
-    rolledBack,
-    recovered: false,
-    code: "ROLLBACK_WINDOW_EXPIRED",
+function attemptFor(plan: ExecutionPlan, approval: ApprovalBinding): Attempt {
+  const { executionID, planDigest } = approval;
+  const operationID = hash(["resume", executionID, planDigest]);
+  return Object.freeze({
+    executionID, operationID, attemptID: `${operationID}:1`,
+    sessionID: plan.sessionID, taskRef: plan.taskRef,
   });
-  const gateBlocked = async (rolledBack: boolean): Promise<RollbackOutcome | null> => {
-    const gate = await checkActivityGate(ports, ctx.plan.sessionID);
-    if (gate.ok) return null;
-    return {
-      rolledBack,
-      recovered: false,
-      code: gate.code === "ACTIVITY_BUSY" ? "ROLLBACK_BLOCKED_ACTIVITY" : gate.code,
-    };
-  };
-
-  if (recoveryExpired()) return windowOutcome(false);
-  const firstBlock = await gateBlocked(false);
-  if (firstBlock) return firstBlock;
-  if (recoveryExpired()) return windowOutcome(false);
-
-  let digestResult: unknown;
-  try {
-    digestResult = await ports.files.readCreatedDigest({ createdPath });
-  } catch {
-    return { rolledBack: false, recovered: false, code: "EXTERNAL_MODIFICATION" };
-  }
-  if (
-    !isRecord(digestResult) ||
-    digestResult["kind"] !== "ok" ||
-    digestResult["digest"] !== installedDigest
-  ) {
-    return { rolledBack: false, recovered: false, code: "EXTERNAL_MODIFICATION" };
-  }
-
-  // Re-judge window and activity immediately before the removal.
-  if (recoveryExpired()) return windowOutcome(false);
-  const removeBlock = await gateBlocked(false);
-  if (removeBlock) return removeBlock;
-  if (recoveryExpired()) return windowOutcome(false);
-
-  let removeResult: unknown;
-  try {
-    removeResult = await ports.files.removeCreated({ createdPath, expectedDigest: installedDigest });
-  } catch {
-    return { rolledBack: false, recovered: false, code: "ROLLBACK_FAILED" };
-  }
-  if (!isRecord(removeResult) || removeResult["kind"] !== "removed") {
-    return {
-      rolledBack: false,
-      recovered: false,
-      code: isRecord(removeResult) && removeResult["kind"] === "changed"
-        ? "EXTERNAL_MODIFICATION"
-        : "ROLLBACK_FAILED",
-    };
-  }
-
-  // Re-judge window and activity immediately before the rollback restart.
-  if (recoveryExpired()) return windowOutcome(true);
-  const restartBlock = await gateBlocked(true);
-  if (restartBlock) return restartBlock;
-  if (recoveryExpired()) return windowOutcome(true);
-
-  let restartResult: unknown;
-  try {
-    restartResult = await ports.restart.restartTarget({
-      appName: ctx.plan.appName,
-      appBundleID: ctx.plan.appBundleID,
-      cliRef: ctx.plan.cliRef,
-      worktree: ctx.plan.worktree,
-      phase: "rollback",
-    });
-  } catch {
-    return { rolledBack: true, recovered: false, code: "ROLLBACK_FAILED" };
-  }
-  if (!isRecord(restartResult) || restartResult["kind"] !== "ok") {
-    return { rolledBack: true, recovered: false, code: "ROLLBACK_FAILED" };
-  }
-
-  // Re-judge window and activity immediately before trust revocation.
-  if (recoveryExpired()) return windowOutcome(true);
-  const revokeBlock = await gateBlocked(true);
-  if (revokeBlock) return revokeBlock;
-  if (recoveryExpired()) return windowOutcome(true);
-
-  let trustResult: unknown;
-  try {
-    trustResult = await ports.trust.revokeAndConfirm({
-      packageDigest: ctx.plan.packageDigest,
-      worktree: ctx.plan.worktree,
-    });
-  } catch {
-    return { rolledBack: true, recovered: false, code: "ROLLBACK_TRUST_UNCONFIRMED" };
-  }
-  if (!isRecord(trustResult) || trustResult["kind"] !== "revoked-confirmed") {
-    return { rolledBack: true, recovered: false, code: "ROLLBACK_TRUST_UNCONFIRMED" };
-  }
-  if (recoveryExpired()) return windowOutcome(true);
-  return { rolledBack: true, recovered: true };
 }
 
-export async function rollbackRestart(
-  plan: RestartPlan,
-  recoveryInfo: RecoveryInfo,
-  ports: RestartPorts,
-): Promise<RollbackResult> {
-  const planDigest = validatePlan(plan).length === 0 ? computePlanDigest(plan) : null;
-  const finishFailed = (code: RestartFailureCode, rolledBack = false, recovered = false): RollbackResult => ({
-    status: "failed",
-    executionID: isRecord(recoveryInfo) ? String(recoveryInfo.executionID ?? "") : "",
-    stage: "rollback",
-    code,
-    finishedAtMs: ports.clock.nowMs(),
-    rolledBack,
-    recovered,
-    recoveryInfo,
-  });
-  if (!planDigest || !isRecord(recoveryInfo)) {
-    return finishFailed("APPROVAL_BINDING_MISMATCH");
-  }
-  // The persisted recovery record must match this exact plan...
-  if (
-    recoveryInfo.planDigest !== planDigest ||
-    recoveryInfo.sessionID !== plan.sessionID ||
-    recoveryInfo.worktree !== plan.worktree ||
-    recoveryInfo.recoveryDeadlineMs !== plan.recoveryDeadlineMs ||
-    !nonEmptyString(recoveryInfo.executionID)
-  ) {
-    return finishFailed("APPROVAL_BINDING_MISMATCH");
-  }
-  // ...must show the recovery worker was ready holding its lock with a
-  // persisted record...
-  if (
-    !nonEmptyString(recoveryInfo.workerRef) ||
-    !nonEmptyString(recoveryInfo.lockRef) ||
-    !nonEmptyString(recoveryInfo.recordRef)
-  ) {
-    return finishFailed("RECOVERY_NOT_READY");
-  }
-  // ...and must identify the exact file this run created. Without that,
-  // standalone rollback cannot blind-delete anything.
-  if (
-    !nonEmptyString(recoveryInfo.createdPath) ||
-    typeof recoveryInfo.installedDigest !== "string" ||
-    !DIGEST_RE.test(recoveryInfo.installedDigest)
-  ) {
-    return finishFailed("ROLLBACK_FAILED");
-  }
-  const now = ports.clock.nowMs();
-  if (!Number.isFinite(now) || now > plan.recoveryDeadlineMs) {
-    return finishFailed("ROLLBACK_WINDOW_EXPIRED");
-  }
-  // Re-confirm the independent worker is still ready holding the same lock.
-  let readiness: unknown;
-  try {
-    readiness = await ports.recovery.ensureReady({
-      sessionID: plan.sessionID,
-      worktree: plan.worktree,
-      executionID: recoveryInfo.executionID,
-    });
-  } catch {
-    return finishFailed("RECOVERY_NOT_READY");
-  }
-  if (
-    !isRecord(readiness) ||
-    readiness["kind"] !== "ready" ||
-    readiness["workerRef"] !== recoveryInfo.workerRef ||
-    readiness["lockRef"] !== recoveryInfo.lockRef ||
-    readiness["recordRef"] !== recoveryInfo.recordRef
-  ) {
-    return finishFailed("RECOVERY_NOT_READY");
-  }
-  const ctx: RunContext = {
-    plan,
-    planDigest,
-    executionID: recoveryInfo.executionID,
-    createdPath: recoveryInfo.createdPath,
-    installedDigest: recoveryInfo.installedDigest,
-    installUncertain: recoveryInfo.installUncertain === true,
-    workerRef: recoveryInfo.workerRef,
-    lockRef: recoveryInfo.lockRef,
-    recordRef: recoveryInfo.recordRef,
-  };
-  const outcome = await rollbackInstalled(ctx, ports);
-  if (outcome.recovered && outcome.rolledBack) {
-    return {
-      status: "rolled-back",
-      executionID: recoveryInfo.executionID,
-      recovered: true,
-      finishedAtMs: ports.clock.nowMs(),
-      recoveryInfo: { ...recoveryInfo, stage: "rollback" },
-    };
-  }
-  return finishFailed(outcome.code ?? "ROLLBACK_FAILED", outcome.rolledBack, outcome.recovered);
+function ownsSlot(plan: ExecutionPlan, file: CreatedFile): boolean {
+  return file.createdPath === `${plan.worktree}/opencode.json` && file.contentDigest === plan.configDigest;
 }
 
-/**
- * Runs one approved restart + resume cycle through injected ports only.
- * Returns a discriminated result; it never throws for expected port
- * failures and never reports success without a task-completed signal.
- */
-export async function runRestartOnce(
-  plan: RestartPlan,
-  approval: ApprovalBinding,
-  ports: RestartPorts,
-  options: RunRestartOptions = {},
-): Promise<RestartResult> {
-  const pollIntervalMs =
-    Number.isFinite(options.pollIntervalMs) && (options.pollIntervalMs as number) > 0
-      ? Math.floor(options.pollIntervalMs as number)
-      : 1000;
-  const maxPolls =
-    Number.isFinite(options.maxPolls) && (options.maxPolls as number) > 0
-      ? Math.floor(options.maxPolls as number)
-      : 10_000;
-
-  const planIssues = validatePlan(plan);
-  const validPlanDigest = planIssues.length === 0 ? computePlanDigest(plan) : null;
-  const executionID = isRecord(approval) ? (nonEmptyString(approval.executionID) ?? "") : "";
-
-  const failNow = (
-    stage: RestartStage,
-    code: RestartFailureCode,
-    ctx: RunContext | null,
-    extra: Partial<Pick<RollbackOutcome, "rolledBack" | "recovered">> = {},
-  ): RestartResult => ({
-    status: "failed",
-    executionID: executionID || null,
-    planDigest: validPlanDigest,
-    stage,
-    code,
-    finishedAtMs: ports.clock.nowMs(),
-    installed: Boolean(ctx?.createdPath || ctx?.installUncertain),
-    rolledBack: extra.rolledBack ?? false,
-    recovered: extra.recovered ?? false,
-    recoveryInfo: ctx ? recoveryInfoOf(ctx, stage) : null,
-  });
-
-  if (planIssues.length > 0 || !validPlanDigest) {
-    return failNow("validation", "PLAN_INVALID", null);
-  }
-  if (
-    !isRecord(approval) ||
-    !executionID ||
-    approval.planDigest !== validPlanDigest ||
-    !Number.isFinite(approval.expiresAtMs)
-  ) {
-    return failNow("approval", "APPROVAL_BINDING_MISMATCH", null);
-  }
-
-  const nowAtStart = ports.clock.nowMs();
-  if (!Number.isFinite(nowAtStart)) return failNow("validation", "PLAN_INVALID", null);
-  if (nowAtStart >= approval.expiresAtMs) return failNow("approval", "APPROVAL_EXPIRED", null);
-  if (nowAtStart >= plan.taskDeadlineMs) return failNow("approval", "TASK_DEADLINE_EXCEEDED", null);
-
-  const ctx: RunContext = {
-    plan,
-    planDigest: validPlanDigest,
-    executionID,
-    createdPath: null,
-    installedDigest: null,
-    installUncertain: false,
-    workerRef: null,
-    lockRef: null,
-    recordRef: null,
-  };
-
-  // One-time consumption happens before any mutation and is not replayable.
-  let consumed = false;
-  try {
-    consumed = await ports.ledger.tryConsume({ executionID, planDigest: validPlanDigest });
-  } catch {
-    return failNow("approval", "PORT_UNAVAILABLE", ctx);
-  }
-  if (consumed !== true) return failNow("approval", "DUPLICATE_EXECUTION", ctx);
-
-  const failWithRollback = async (
-    stage: RestartStage,
-    code: RestartFailureCode,
-  ): Promise<RestartResult> => {
-    // No positively identified created file: either nothing was written
-    // (known-empty) or the write is uncertain. Never blind-delete, and
-    // only claim recovered for the known-empty case.
-    if (!ctx.createdPath) {
-      return failNow(stage, code, ctx, { recovered: !ctx.installUncertain });
-    }
-    const outcome = await rollbackInstalled(ctx, ports);
-    const effectiveCode = outcome.code ?? code;
-    const effectiveStage: RestartStage = outcome.code ? "rollback" : stage;
-    return failNow(effectiveStage, effectiveCode, ctx, {
-      rolledBack: outcome.rolledBack,
-      recovered: outcome.recovered,
-    });
-  };
-
-  const runDeadlineCode = (): RestartFailureCode | null => {
-    const now = ports.clock.nowMs();
-    if (!Number.isFinite(now)) return "TASK_DEADLINE_EXCEEDED";
-    if (now >= approval.expiresAtMs) return "APPROVAL_EXPIRED";
-    if (now >= plan.taskDeadlineMs) return "TASK_DEADLINE_EXCEEDED";
-    return null;
-  };
-
-  // Gate immediately before a mutation: deadlines, then idle activity,
-  // then deadlines again (the activity probe itself may take time).
-  // A busy target is never mutated/restart-interrupted past this gate.
-  const gateIdleBefore = async (stage: RestartStage): Promise<RestartResult | null> => {
-    const before = runDeadlineCode();
-    if (before) {
-      return ctx.createdPath
-        ? failWithRollback(stage, before)
-        : failNow(stage, before, ctx, { recovered: !ctx.installUncertain });
-    }
-    const gate = await checkActivityGate(ports, plan.sessionID);
-    if (!gate.ok) {
-      return ctx.createdPath
-        ? failWithRollback(stage, gate.code)
-        : failNow(stage, gate.code, ctx, { recovered: !ctx.installUncertain });
-    }
-    const after = runDeadlineCode();
-    if (after) {
-      return ctx.createdPath
-        ? failWithRollback(stage, after)
-        : failNow(stage, after, ctx, { recovered: !ctx.installUncertain });
-    }
-    return null;
-  };
-
-  // 1. Pre-change gate before recovery readiness.
-  const firstGate = await gateIdleBefore("activity");
-  if (firstGate) return firstGate;
-
-  // 2. Independent recovery must be confirmed ready before installing.
-  //    A throwing/malformed readiness probe may have started the worker
-  //    anyway, so no recovery is claimed for those outcomes.
-  let readiness: unknown;
-  try {
-    readiness = await ports.recovery.ensureReady({
-      sessionID: plan.sessionID,
-      worktree: plan.worktree,
-      executionID,
-    });
-  } catch {
-    return failNow("recovery-readiness", "RECOVERY_NOT_READY", ctx, { recovered: false });
-  }
-  if (
-    !isRecord(readiness) ||
-    readiness["kind"] !== "ready" ||
-    !nonEmptyString(readiness["workerRef"]) ||
-    !nonEmptyString(readiness["lockRef"]) ||
-    !nonEmptyString(readiness["recordRef"])
-  ) {
-    return failNow("recovery-readiness", "RECOVERY_NOT_READY", ctx, { recovered: false });
-  }
-  ctx.workerRef = readiness["workerRef"] as string;
-  ctx.lockRef = readiness["lockRef"] as string;
-  ctx.recordRef = readiness["recordRef"] as string;
-
-  // 3. Read-only target inspection, then the gate immediately before
-  //    the install mutation (inspecting may itself take time).
-  let inspection: unknown;
-  try {
-    inspection = await ports.files.inspectTarget({ worktree: plan.worktree });
-  } catch {
-    return failNow("install", "INSTALL_FAILED", ctx, { recovered: true });
-  }
-  if (!isRecord(inspection) || inspection["kind"] === "unknown") {
-    return failNow("install", "INSTALL_FAILED", ctx, { recovered: true });
-  }
-  if (inspection["kind"] !== "absent") {
-    return failNow("install", "INSTALL_CONFLICT", ctx, { recovered: true });
-  }
-
-  const installGate = await gateIdleBefore("install");
-  if (installGate) return installGate;
-
-  let installResult: unknown;
-  try {
-    installResult = await ports.files.install({
-      worktree: plan.worktree,
-      packageDigest: plan.packageDigest,
-    });
-  } catch {
-    // Uncertain write: may have created something. Do not assume the
-    // target is untouched and do not blind-delete without a digest.
-    ctx.installUncertain = true;
-    return failNow("install", "INSTALL_FAILED", ctx, { recovered: false });
-  }
-  if (!isRecord(installResult)) {
-    ctx.installUncertain = true;
-    return failNow("install", "INSTALL_FAILED", ctx, { recovered: false });
-  }
-  if (installResult["kind"] === "conflict") {
-    // Contractually created nothing here; any pre-existing file is the
-    // owner's and must not be removed by this run.
-    return failNow("install", "INSTALL_CONFLICT", ctx, { recovered: true });
-  }
-  if (installResult["kind"] === "failed") {
-    // Contractually created nothing here.
-    return failNow("install", "INSTALL_FAILED", ctx, { recovered: true });
-  }
-  if (
-    installResult["kind"] !== "created" ||
-    !nonEmptyString(installResult["createdPath"]) ||
-    typeof installResult["contentDigest"] !== "string" ||
-    !DIGEST_RE.test(installResult["contentDigest"])
-  ) {
-    ctx.installUncertain = true;
-    const partialPath = nonEmptyString(installResult["createdPath"]);
-    if (partialPath) ctx.createdPath = partialPath;
-    return failNow("install", "INSTALL_FAILED", ctx, { recovered: false });
-  }
-  ctx.createdPath = installResult["createdPath"] as string;
-  ctx.installedDigest = installResult["contentDigest"] as string;
-
-  // 4. Gate immediately before restarting the approved target. In
-  //    particular, a target that became busy after install is never
-  //    restart-interrupted.
-  const restartGate = await gateIdleBefore("restart");
-  if (restartGate) return restartGate;
-
-  let restartResult: unknown;
-  try {
-    restartResult = await ports.restart.restartTarget({
-      appName: plan.appName,
-      appBundleID: plan.appBundleID,
-      cliRef: plan.cliRef,
-      worktree: plan.worktree,
-      phase: "install",
-    });
-  } catch {
-    return failWithRollback("restart", "RESTART_FAILED");
-  }
-  if (!isRecord(restartResult) || restartResult["kind"] !== "ok") {
-    return failWithRollback("restart", "RESTART_FAILED");
-  }
-
-  // 5. Gate immediately before the desktop authorization wait. Deadlines
-  //    are re-judged here, so a restart that overran the task deadline
-  //    cannot proceed to authorize/resume.
-  const authGate = await gateIdleBefore("desktop-authorization");
-  if (authGate) return authGate;
-
-  let authResult: unknown;
-  try {
-    authResult = await ports.desktop.awaitAuthorization({
-      appName: plan.appName,
-      appBundleID: plan.appBundleID,
-      packageDigest: plan.packageDigest,
-      authorizationChannelRef: plan.authorizationChannelRef,
-    });
-  } catch {
-    return failWithRollback("desktop-authorization", "DESKTOP_AUTHORIZATION_BLOCKED");
-  }
-  if (!isRecord(authResult) || authResult["kind"] !== "approved") {
-    return failWithRollback("desktop-authorization", "DESKTOP_AUTHORIZATION_BLOCKED");
-  }
-
-  // 6. Plugin load must be confirmed for the exact package digest.
-  let loadResult: unknown;
-  try {
-    loadResult = await ports.plugin.verifyLoaded({
-      sessionID: plan.sessionID,
-      packageDigest: plan.packageDigest,
-    });
-  } catch {
-    return failWithRollback("plugin-load", "PLUGIN_LOAD_UNCONFIRMED");
-  }
-  if (
-    !isRecord(loadResult) ||
-    loadResult["kind"] !== "loaded" ||
-    loadResult["packageDigest"] !== plan.packageDigest
-  ) {
-    return failWithRollback("plugin-load", "PLUGIN_LOAD_UNCONFIRMED");
-  }
-
-  // 7. Pre-resume checks: deadlines first, then activity. An
-  //    already-running target task is skipped, never resumed twice,
-  //    and never interrupted by this step.
-  const resumeDeadline = runDeadlineCode();
-  if (resumeDeadline) return failWithRollback("resume", resumeDeadline);
-  let preResume: ActivitySnapshot | null = null;
-  try {
-    preResume = parseActivity(await ports.activity.check({ sessionID: plan.sessionID }));
-  } catch {
-    preResume = null;
-  }
-  if (!preResume) return failWithRollback("resume", "ACTIVITY_UNKNOWN");
-  if (preResume.otherActive === true) return failWithRollback("resume", "OTHER_ACTIVE_SESSIONS");
-  if (preResume.otherActive === "unknown" || preResume.target === "unknown") {
-    return failWithRollback("resume", "ACTIVITY_UNKNOWN");
-  }
-
-  let resumeMode: "resumed" | "already-running";
-  if (preResume.target === "busy") {
-    resumeMode = "already-running";
+/** Sole eligibility rule for automatic and independently resumed rollback. */
+function rollbackProof(plan: ExecutionPlan, row: JournalRecord): z.infer<typeof proof> {
+  const { state: s, version } = row;
+  requireProof(s.phase === "installed" || s.phase === "observed", "ROLLBACK_FAILED");
+  requireProof(ownsSlot(plan, s.file), "EXTERNAL_MODIFICATION");
+  if (s.phase === "installed") {
+    requireProof(version === 2, "ROLLBACK_FAILED");
   } else {
-    // Re-judge deadlines immediately before the resume mutation.
-    const resumeDeadline2 = runDeadlineCode();
-    if (resumeDeadline2) return failWithRollback("resume", resumeDeadline2);
-    let resumeResult: unknown;
-    try {
-      resumeResult = await ports.resume.resumeOnce({
-        sessionID: plan.sessionID,
-        taskRef: plan.taskRef,
-        executionID,
-      });
-    } catch {
-      return failWithRollback("resume", "RESUME_RECEIPT_UNKNOWN");
-    }
-    if (!isRecord(resumeResult)) return failWithRollback("resume", "RESUME_RECEIPT_UNKNOWN");
-    if (resumeResult["kind"] === "accepted") {
-      if (!nonEmptyString(resumeResult["resumeRef"])) {
-        return failWithRollback("resume", "RESUME_RECEIPT_UNKNOWN");
-      }
-      resumeMode = "resumed";
-    } else if (resumeResult["kind"] === "already-running") {
-      resumeMode = "already-running";
-    } else if (resumeResult["kind"] === "failed") {
-      return failWithRollback("resume", "RESUME_FAILED");
-    } else {
-      // Lost/unknown receipt: never blindly resend the resume.
-      return failWithRollback("resume", "RESUME_RECEIPT_UNKNOWN");
-    }
+    const { receipt: r, observation: o } = s;
+    requireProof(version >= 5 && o.priorVersion === version - 1 &&
+      (o.kind === "completed" || o.kind === "failed") &&
+      isDeepStrictEqual(r.attempt, attemptFor(plan, row.approval)) &&
+      isDeepStrictEqual(o.attempt, r.attempt) && o.resumeRef === r.resumeRef,
+    "TASK_OBSERVATION_UNKNOWN");
+  }
+  return s;
+}
+
+function now(ports: RestartPorts): number {
+  try { return ports.clock.nowMs(); } catch { return NaN; }
+}
+
+// A local cursor is only an expected revision. No effect trusts it without
+// re-reading the worker. Losing a CAS acknowledgment never implies no write.
+class Cycle {
+  stage: RestartStage = "recovery-readiness";
+  row?: JournalRecord;
+  file: CreatedFile | null = null;
+  accepted: ResumeReceipt | null = null;
+  uncertain = false;
+  removed = false;
+
+  constructor(
+    readonly plan: ExecutionPlan,
+    readonly executionID: string,
+    readonly ports: RestartPorts,
+    readonly approval?: ApprovalBinding,
+  ) {}
+
+  info(): RecoveryInfo | null {
+    if (!this.row) return null;
+    return { record: this.row, installUncertain: this.uncertain, createdFile: this.file, receipt: this.accepted };
   }
 
-  // 8. Wait for the completion signal or the task deadline. The resumed
-  //    task is not interrupted immediately and resume is not resent.
-  //    The deadline is re-judged after every observation returns, so a
-  //    completion that arrives late is not a success.
-  for (let poll = 0; poll < maxPolls; poll++) {
-    const now = ports.clock.nowMs();
-    if (!Number.isFinite(now) || now >= plan.taskDeadlineMs) {
-      return failWithRollback("task-wait", "TASK_DEADLINE_EXCEEDED");
+  time(): number {
+    const t = now(this.ports);
+    if (this.stage !== "rollback") {
+      requireProof(Number.isFinite(t) && t < this.approval!.expiresAtMs, "APPROVAL_EXPIRED");
+      requireProof(t < this.plan.taskDeadlineMs, "TASK_DEADLINE_EXCEEDED");
     }
-    let observed: unknown;
-    try {
-      observed = await ports.resume.observeTask({
-        sessionID: plan.sessionID,
-        taskRef: plan.taskRef,
-      });
-    } catch {
-      observed = null;
-    }
-    const kind = isRecord(observed) ? observed["kind"] : null;
-    if (kind === "completed") {
-      const completedAt = ports.clock.nowMs();
-      if (!Number.isFinite(completedAt) || completedAt >= plan.taskDeadlineMs) {
-        return failWithRollback("task-wait", "TASK_DEADLINE_EXCEEDED");
-      }
-      // Timely completion still defaults to rollback inside the
-      // recovery window; only a confirmed recovery is final success.
-      const outcome = await rollbackInstalled(ctx, ports);
-      if (outcome.recovered && outcome.rolledBack) {
-        return {
-          status: "succeeded",
-          executionID,
-          planDigest: validPlanDigest,
-          packageDigest: plan.packageDigest,
-          resume: resumeMode,
-          rolledBack: true,
-          recovered: true,
-          finishedAtMs: ports.clock.nowMs(),
-          recoveryInfo: recoveryInfoOf(ctx, "task-wait"),
-        };
-      }
-      return failNow("rollback", outcome.code ?? "ROLLBACK_FAILED", ctx, {
-        rolledBack: outcome.rolledBack,
-        recovered: false,
-      });
-    }
-    if (kind === "failed") return failWithRollback("task-wait", "TASK_FAILED");
-    const remaining = plan.taskDeadlineMs - ports.clock.nowMs();
-    if (!Number.isFinite(remaining) || remaining <= 0) {
-      return failWithRollback("task-wait", "TASK_DEADLINE_EXCEEDED");
-    }
-    try {
-      await ports.clock.sleepMs(Math.min(pollIntervalMs, remaining));
-    } catch {
-      return failWithRollback("task-wait", "TASK_OBSERVATION_UNKNOWN");
-    }
+    const rollback = (this.approval ?? this.row?.approval)?.rollback;
+    requireProof(Number.isFinite(t) && t <= this.plan.recoveryDeadlineMs &&
+      (!rollback || t < rollback.expiresAtMs), "ROLLBACK_WINDOW_EXPIRED");
+    return t;
   }
-  return failWithRollback("task-wait", "TASK_OBSERVATION_UNKNOWN");
+
+  async read(): Promise<JournalRecord> {
+    this.time();
+    const raw = await this.ports.journal.read(this.executionID);
+    this.time();
+    const { record: row, held, pendingRevert } = parse(snapshot, raw, "RECOVERY_NOT_READY");
+    requireProof(row.approval.executionID === this.executionID &&
+      row.approval.planDigest === computePlanDigest(this.plan) &&
+      (!this.approval || isDeepStrictEqual(row.approval, this.approval)), "APPROVAL_BINDING_MISMATCH");
+    requireProof(isDeepStrictEqual(held, row.owner) &&
+      pendingRevert === (row.state.phase !== "recovered") &&
+      (!this.row || isDeepStrictEqual(row, this.row)), "RECOVERY_NOT_READY");
+    this.row = row;
+    this.time();
+    return row;
+  }
+
+  async whenIdle<T>(issue: () => T): Promise<T> {
+    this.time();
+    let a: ActivitySnapshot;
+    try { a = await this.ports.activity.check(this.plan); }
+    catch { throw new Stop("ACTIVITY_UNKNOWN"); }
+    requireProof(a?.otherActive !== true, "OTHER_ACTIVE_SESSIONS");
+    requireProof(a?.otherActive === false && (a.target === "idle" || a.target === "busy"), "ACTIVITY_UNKNOWN");
+    requireProof(a.target === "idle", this.stage === "rollback" ? "ROLLBACK_BLOCKED_ACTIVITY" : "ACTIVITY_BUSY");
+    this.time();
+    return issue();
+  }
+
+  // Last await is activity, never a worker call. Fence and clock are
+  // synchronous; issue the effect here, not in an awaiting caller.
+  async guarded<T>(effect: (scope: Scope) => Promise<T>): Promise<T> {
+    const row = await this.read();
+    return this.whenIdle(() => {
+      requireProof(this.ports.journal.isCurrent(row) === true, "RECOVERY_NOT_READY");
+      this.time();
+      return effect(Object.freeze({ plan: this.plan, record: row }));
+    });
+  }
+
+  async advance(next: JournalState): Promise<void> {
+    const expected = this.row!;
+    const sealed = parse(state, next, "RECOVERY_NOT_READY");
+    const commit = () => this.ports.journal.compareAndSet(expected, sealed);
+    // Recording a receipt or observation is evidence preservation, not
+    // a target mutation. The submitted task may itself be busy.
+    const evidence = next.phase === "accepted" || next.phase === "observed";
+    this.time();
+    const ok = evidence ? await commit() : await this.guarded(commit);
+    requireProof(ok === true, "RECOVERY_NOT_READY");
+    this.row = Object.freeze({ ...expected, version: expected.version + 1, state: sealed });
+    await this.read();
+  }
+
+  async checkFile(file: CreatedFile): Promise<void> {
+    const actual = await this.guarded(scope => this.ports.files.inspectCreated(scope));
+    this.time();
+    requireProof(isDeepStrictEqual(actual, file), "EXTERNAL_MODIFICATION");
+  }
+
+  async checkAbsent(): Promise<void> {
+    const result = await this.guarded(scope => this.ports.files.inspectTarget(scope));
+    this.time();
+    requireProof(result?.kind === "absent" && result.nonLink === true &&
+      result.path === `${this.plan.worktree}/opencode.json`,
+    this.stage === "rollback" ? "ROLLBACK_FAILED" : "INSTALL_CONFLICT");
+  }
+
+  async run(interval: number, limit: number): Promise<void> {
+    const { plan, ports } = this;
+    this.stage = "activity";
+    await this.whenIdle(() => undefined);
+    this.stage = "recovery-readiness";
+    const initial = await this.read();
+    requireProof(initial.version === 0 && initial.state.phase === "ready", "DUPLICATE_EXECUTION");
+    this.stage = "install";
+    await this.checkAbsent();
+    await this.advance({ phase: "installing" });
+    const result = await this.guarded(scope => {
+      this.uncertain = true;
+      return ports.files.install(scope);
+    });
+    if (result?.kind === "failed" || result?.kind === "conflict") {
+      this.uncertain = false;
+      this.time();
+      throw new Stop(result.kind === "conflict" ? "INSTALL_CONFLICT" : "INSTALL_FAILED");
+    }
+    const file = parse(created, result, "INSTALL_FAILED");
+    requireProof(ownsSlot(plan, file), "INSTALL_FAILED");
+    this.file = file;
+    this.time();
+    await this.advance({ phase: "installed", file });
+    this.uncertain = false;
+
+    this.stage = "restart";
+    await this.checkFile(file);
+    const restarted = await this.guarded(scope => ports.restart.restartTarget(scope, "install"));
+    this.time();
+    requireProof(restarted?.kind === "ok", "RESTART_FAILED");
+    this.stage = "desktop-authorization";
+    await this.checkFile(file);
+    const auth = await this.guarded(scope => ports.desktop.awaitAuthorization(scope));
+    this.time();
+    requireProof(auth?.kind === "approved" && auth.desktopApprovalHash === plan.desktopApprovalHash,
+      "DESKTOP_AUTHORIZATION_BLOCKED");
+    this.stage = "plugin-load";
+    const loaded = await this.guarded(scope => ports.plugin.verifyLoaded(scope));
+    this.time();
+    requireProof(loaded?.kind === "loaded" && loaded.packageDigest === plan.packageDigest &&
+      loaded.packageOrigin === plan.packageOrigin && loaded.manifestDigest === plan.manifestDigest &&
+      loaded.packageName === plan.packageName && loaded.packageVersion === plan.packageVersion &&
+      loaded.serviceRef === plan.serviceRef && loaded.sessionID === plan.sessionID, "PLUGIN_LOAD_UNCONFIRMED");
+
+    this.stage = "resume";
+    const id = attemptFor(plan, initial.approval);
+    await this.checkFile(file);
+    await this.advance({ phase: "pending", file, attempt: id });
+    await this.checkFile(file);
+    const raw = await this.guarded(scope => ports.resume.resumeOnce(scope, id));
+    const accepted = parse(receipt, raw, "RESUME_RECEIPT_UNKNOWN");
+    requireProof(isDeepStrictEqual(accepted.attempt, id), "RESUME_RECEIPT_UNKNOWN");
+    this.accepted = accepted;
+    this.time();
+    await this.advance({ phase: "accepted", file, receipt: accepted });
+
+    this.stage = "task-wait";
+    for (let poll = 0; poll < limit; poll++) {
+      const row = await this.read();
+      this.time();
+      const raw = await ports.resume.observeTask(Object.freeze({ plan, record: row }), accepted);
+      this.time();
+      const signal = parse(observation, raw, "TASK_OBSERVATION_UNKNOWN");
+      requireProof(signal.priorVersion === row.version && signal.resumeRef === accepted.resumeRef &&
+        isDeepStrictEqual(signal.attempt, id), "TASK_OBSERVATION_UNKNOWN");
+      await this.advance({ phase: "observed", file, receipt: accepted, observation: signal });
+      this.time();
+      if (signal.kind === "completed") return;
+      if (signal.kind === "failed") throw new Stop("TASK_FAILED");
+      if (poll + 1 < limit) {
+        const end = Math.min(plan.taskDeadlineMs, initial.approval.expiresAtMs, initial.approval.rollback.expiresAtMs);
+        await ports.clock.sleepMs(Math.min(interval, end - this.time()));
+        this.time();
+      }
+    }
+    throw new Stop("TASK_OBSERVATION_UNKNOWN");
+  }
+
+  async rollback(): Promise<Recovered> {
+    this.stage = "rollback";
+    const { ports, plan } = this;
+    const row = await this.read();
+    const proof = rollbackProof(plan, row);
+    this.file = proof.file;
+    await this.checkFile(proof.file);
+    await this.advance({ phase: "reverting", proof });
+    await this.checkFile(proof.file);
+    const removed = await this.guarded(scope => ports.files.removeCreated(scope, proof.file));
+    requireProof(removed?.kind === "removed",
+      removed?.kind === "changed" ? "EXTERNAL_MODIFICATION" : "ROLLBACK_FAILED");
+    this.removed = true;
+    this.time();
+    const restarted = await this.guarded(scope => ports.restart.restartTarget(scope, "rollback"));
+    this.time();
+    requireProof(restarted?.kind === "ok", "ROLLBACK_FAILED");
+    const trust = await this.guarded(scope => ports.trust.revokeAndConfirm(scope));
+    requireProof(trust?.kind === "revoked-confirmed", "ROLLBACK_TRUST_UNCONFIRMED");
+    this.time();
+    await this.checkAbsent();
+    const confirmed = await this.guarded(scope => ports.recovery.confirm(scope));
+    this.time();
+    requireProof(confirmed?.appHealthy === true && confirmed.appName === plan.appName &&
+      confirmed.appBundleID === plan.appBundleID && confirmed.cliRef === plan.cliRef &&
+      confirmed.serviceHealthy === true && confirmed.serviceRef === plan.serviceRef &&
+      confirmed.originalSessionRestored === true && confirmed.sessionID === plan.sessionID &&
+      confirmed.worktree === plan.worktree && confirmed.candidateAbsent === true &&
+      confirmed.baselineRef === plan.baselineRef && confirmed.baselineRestored === true, "ROLLBACK_FAILED");
+    await this.advance({ phase: "recovered", proof });
+    return {
+      executionID: this.executionID, planDigest: row.approval.planDigest,
+      rolledBack: true, recovered: true, finishedAtMs: this.time(), recoveryInfo: this.info()!,
+    };
+  }
+}
+
+function failure(ports: RestartPorts, error: unknown, cycle?: Cycle): Failure {
+  const stage = cycle?.stage ?? "validation";
+  return {
+    status: "failed", stage,
+    code: error instanceof Stop ? error.code : "PORT_UNAVAILABLE",
+    executionID: cycle?.executionID ?? null, planDigest: cycle ? computePlanDigest(cycle.plan) : null,
+    installed: Boolean(cycle?.file || cycle?.uncertain), rolledBack: cycle?.removed ?? false,
+    recovered: false, finishedAtMs: now(ports), recoveryInfo: cycle?.info() ?? null,
+  };
+}
+
+/** An ID is a lookup key, never a recovery record or a new grant. */
+export async function rollbackRestart(
+  plan: ExecutionPlan, executionID: string, ports: RestartPorts,
+): Promise<RollbackResult> {
+  let cycle: Cycle | undefined;
+  try {
+    cycle = new Cycle(parse(executionPlan, plan, "PLAN_INVALID"),
+      parse(ref, executionID, "APPROVAL_BINDING_MISMATCH"), ports);
+    const result = await cycle.rollback();
+    return { ...result, status: "rolled-back", finishedAtMs: cycle.time() };
+  } catch (error) {
+    return failure(ports, error, cycle);
+  }
+}
+
+export async function runRestartOnce(
+  plan: ExecutionPlan, approval: ApprovalBinding, ports: RestartPorts, options: RunRestartOptions = {},
+): Promise<RestartResult> {
+  let cycle: Cycle | undefined;
+  try {
+    // Parsing clones and freezes all nested authority before the first await.
+    const sealed = parse(executionPlan, plan, "PLAN_INVALID");
+    const grant = parse(binding, approval, "APPROVAL_BINDING_MISMATCH");
+    requireProof(grant.planDigest === computePlanDigest(sealed), "APPROVAL_BINDING_MISMATCH");
+    cycle = new Cycle(sealed, grant.executionID, ports, grant);
+    const { pollIntervalMs = 1000, maxPolls = 10_000 } = options;
+    requireProof(Number.isSafeInteger(pollIntervalMs) && pollIntervalMs > 0 &&
+      Number.isSafeInteger(maxPolls) && maxPolls > 0, "PLAN_INVALID");
+    let failed: Failure | undefined;
+    try {
+      await cycle.run(pollIntervalMs, maxPolls);
+      cycle.time();
+    } catch (error) {
+      failed = failure(ports, error, cycle);
+      // Only a known pre-dispatch failure or proven terminal failure permits
+      // automatic withdrawal. Ambiguity leaves the worker's evidence intact.
+      if (!["RESTART_FAILED", "DESKTOP_AUTHORIZATION_BLOCKED", "PLUGIN_LOAD_UNCONFIRMED",
+        "TASK_FAILED"].includes(failed.code)) return failed;
+    }
+    const result = await cycle.rollback();
+    const finishedAtMs = cycle.time();
+    if (failed) return { ...failed, ...result, finishedAtMs };
+    return { ...result, finishedAtMs, status: "succeeded", packageDigest: sealed.packageDigest, resume: "resumed" };
+  } catch (error) {
+    return failure(ports, error, cycle);
+  }
 }
