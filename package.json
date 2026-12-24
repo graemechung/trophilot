@@ -1,0 +1,70 @@
+{
+  "name": "trophilot",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Experimental OpenCode V2 plugin for quota-, time- and policy-aware model and agent selection, with explicit session handoff.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.ts",
+      "default": "./dist/index.js"
+    },
+    "./handoff": {
+      "types": "./dist/types/handoff.ts",
+      "default": "./dist/handoff.js"
+    },
+    "./host": {
+      "types": "./dist/types/host.ts",
+      "default": "./dist/host.js"
+    },
+    "./slim": {
+      "types": "./dist/types/slim.ts",
+      "default": "./dist/slim.js"
+    },
+    "./trusted-file": {
+      "types": "./dist/types/trusted-file.ts",
+      "default": "./dist/trusted-file.js"
+    },
+    "./quota": {
+      "types": "./dist/types/quota.ts",
+      "default": "./dist/quota.js"
+    },
+    "./policy": {
+      "types": "./dist/types/policy.ts",
+      "default": "./dist/policy.js"
+    },
+    "./scheduling": {
+      "types": "./dist/types/scheduling.ts",
+      "default": "./dist/scheduling.js"
+    },
+    "./dcp": {
+      "types": "./dist/types/dcp.ts",
+      "default": "./dist/dcp.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "typecheck": "bun check",
+    "build": "bun build src/index.ts src/handoff.ts src/host.ts src/slim.ts src/quota.ts src/dcp.ts src/policy.ts src/scheduling.ts src/trusted-file.ts --entry-naming='[name].[ext]' --outdir dist --target bun --format esm --external @opencode/plugin && mkdir -p dist/types/policy dist/types/handoff && cp src/index.ts src/config-file.ts src/control-contract.ts src/controls.ts src/presets.ts src/runtime.ts src/handoff.ts src/host.ts src/slim.ts src/quota.ts src/dcp.ts src/policy.ts src/scheduling.ts src/trusted-file.ts dist/types/ && cp src/policy/time.ts src/policy/provider-map.ts src/policy/quota.ts dist/types/policy/ && cp src/handoff/core.ts src/handoff/journal.ts src/handoff/adapter.ts src/handoff/registration.ts dist/types/handoff/",
+    "verify:pack": "bun run scripts/verify-host.ts --pack-only",
+    "verify:host": "bun run scripts/verify-host.ts",
+    "test": "bun test"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/graemechung/trophilot.git"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.6.6",
+    "jsonc-parser": "3.3.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@opencode/cli": "2.6.6",
+    "@types/bun": "1.5.0"
+  }
+}

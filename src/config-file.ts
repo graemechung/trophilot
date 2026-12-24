@@ -1,0 +1,43 @@
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { parsePresetConfig, type PresetConfig } from "./presets";
+
+/**
+ * Setup-time snapshot only. Never search the project, accept plugin options
+ * as policy, create directories or repair permissions. The host environment
+ * and ancestors of the user config root are trusted; same-user replacement
+ * and changes after setup are outside this boundary.
+ */
+export function loadPresetConfig(root?: string): PresetConfig | undefined {
+  try {
+    root ??= process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
+    const uid = process.getuid?.();
+    if (uid === undefined || !isAbsolute(root) || root.split("/").includes("..") ||
+        !constants.O_NOFOLLOW) return;
+    // lstat("link/") follows a directory symlink. Inspect the entry itself.
+    root = resolve(root);
+    const directory = join(root, "trophilot");
+    for (const entry of [root, directory]) {
+      const stat = lstatSync(entry);
+      if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o022)) return;
+    }
+    const file = join(directory, "trophilot.jsonc");
+    if (!lstatSync(file).isFile()) return;
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.uid !== uid || (stat.mode & 0o022) ||
+          stat.nlink !== 1 || stat.size < 1 || stat.size > 65536) return;
+      const data = Buffer.alloc(stat.size + 1);
+      if (readSync(fd, data, 0, data.length, 0) !== stat.size) return;
+      const after = fstatSync(fd);
+      if (after.size !== stat.size || after.ctimeMs !== stat.ctimeMs) return;
+      return parsePresetConfig(new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(0, stat.size)));
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}

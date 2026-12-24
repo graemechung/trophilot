@@ -1,0 +1,16 @@
+{
+  "agents": {
+    "fixer": {
+      "skills_add": ["git-workflow"]
+    },
+    "deep": {
+      "skills_add": ["git-workflow"]
+    },
+    "ultrabrain": {
+      "skills_add": ["git-workflow"]
+    },
+    "designer": {
+      "skills_add": ["oil-ui", "git-workflow"]
+    }
+  }
+}
