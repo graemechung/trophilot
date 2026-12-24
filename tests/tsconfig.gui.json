@@ -1,0 +1,8 @@
+{
+  "extends": "../gui/tsconfig.json",
+  "compilerOptions": {
+    "types": ["bun"],
+    "skipLibCheck": true
+  },
+  "include": ["gui-*.test.ts"]
+}

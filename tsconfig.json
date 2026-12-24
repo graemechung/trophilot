@@ -11,5 +11,6 @@
     "forceConsistentCasingInFileNames": true,
     "verbatimModuleSyntax": true
   },
+  "exclude": ["tests/gui-*.test.ts"],
   "include": ["src/**/*.ts", "tests/**/*.ts", "scripts/**/*.ts"]
 }

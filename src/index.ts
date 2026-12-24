@@ -27,7 +27,21 @@ import {
 } from "./slim";
 
 export { trophilotRpc } from "./controls";
-export type { Control, ControlResult, DecisionRecord } from "./control-contract";
+// `statusEvidenceSchema` is the wire contract of a correlated status reply.
+// It is for trusted host clients; the model-facing tool never receives it.
+export { statusEvidenceSchema } from "./control-contract";
+export type {
+  ApplyEligibility,
+  Control,
+  ControlResult,
+  DecisionRecord,
+  PolicyHold,
+  PolicyTarget,
+  RoleEvidence,
+  SessionKind,
+  SlimBinding,
+  StatusEvidence,
+} from "./control-contract";
 
 /** Preset controls only. Session model switching and handoff remain separate. */
 export const plugin = Plugin.define({

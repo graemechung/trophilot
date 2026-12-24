@@ -3,11 +3,14 @@ import type { Plugin } from "@opencode/plugin";
 import { ZodError } from "zod";
 import {
   applySlimPreset,
+  observeSlimRoles,
   readSlimPreset,
+  slimRolesProve,
   slimSessionPresetRpcDefinition,
   type ApplySlimPresetRequest,
   type ReadSlimPresetRequest,
   type SlimPresetState,
+  type SlimRoleRequirements,
   type SlimRpcContext,
 } from "../src/slim";
 
@@ -560,5 +563,117 @@ describe("applySlimPreset", () => {
       presetName: "deep-work",
     });
     expect(result).toMatchObject({ ok: false, reason: "apply_failed" });
+  });
+});
+
+/**
+ * Critical-role evidence: what the policy requires of every role, compared
+ * with the team a read state reports. Pure functions over synthetic state;
+ * nothing here involves a host, Slim plugin or network.
+ */
+describe("critical-role evidence", () => {
+  const roles: SlimRoleRequirements = {
+    deep: { model: "provider-a/model-a", variant: "high" },
+    coordinator: { model: "provider-b/model-b", variant: "low" },
+  };
+  const team = (
+    agentModels: Record<string, string>,
+    agentVariants: Record<string, string>,
+  ): NonNullable<SlimPresetState["team"]> => ({ agentModels, agentVariants, inheritance: {} });
+  const exact = team(
+    { deep: "provider-a/model-a", coordinator: "provider-b/model-b" },
+    { deep: "high", coordinator: "low" },
+  );
+  const statuses = (state: SlimPresetState) => observeSlimRoles(state, roles).map(role => role.status);
+
+  test("each required role is observed exactly; an unreported role is missing", () => {
+    const state = makeState({ team: team({ deep: "provider-a/model-a" }, { deep: "high" }) });
+    expect(observeSlimRoles(state, roles)).toEqual([
+      {
+        role: "deep", status: "match", expected: roles.deep,
+        observed: { model: "provider-a/model-a", variant: "high" },
+      },
+      {
+        role: "coordinator", status: "missing", expected: roles.coordinator,
+        observed: { model: undefined, variant: undefined },
+      },
+    ]);
+    expect(slimRolesProve(state, roles)).toBe(false);
+  });
+
+  test("only an exact team for every role proves", () => {
+    expect(statuses(makeState({ team: exact }))).toEqual(["match", "match"]);
+    expect(slimRolesProve(makeState({ team: exact }), roles)).toBe(true);
+  });
+
+  test("a wrong model, a wrong variant or a single reported part is a mismatch", () => {
+    const table: Array<[NonNullable<SlimPresetState["team"]>, ReturnType<typeof statuses>]> = [
+      [team(
+        { deep: "provider-a/model-a", coordinator: "provider-b/model-b" },
+        { deep: "high", coordinator: "high" },
+      ), ["match", "mismatch"]],
+      [team(
+        { deep: "provider-a/model-a", coordinator: "provider-b/model-c" },
+        { deep: "high", coordinator: "low" },
+      ), ["match", "mismatch"]],
+      [team(
+        { deep: "provider-a/model-a", coordinator: "provider-b/model-b" },
+        { deep: "high" },
+      ), ["match", "mismatch"]],
+      [team({ deep: "provider-a/model-a" }, { deep: "high", coordinator: "low" }), ["match", "mismatch"]],
+      // A role with only one part reported is a mismatch, not missing.
+      [team({ coordinator: "provider-b/model-b" }, { deep: "high" }), ["mismatch", "mismatch"]],
+    ];
+    for (const [wrong, expected] of table) {
+      const state = makeState({ team: wrong });
+      expect(statuses(state)).toEqual(expected);
+      expect(slimRolesProve(state, roles)).toBe(false);
+    }
+  });
+
+  test("no team, no requirement and unreported roles never prove", () => {
+    expect(statuses(makeState({ team: undefined }))).toEqual(["missing", "missing"]);
+    expect(slimRolesProve(makeState({ team: undefined }), roles)).toBe(false);
+    expect(slimRolesProve(makeState({ team: exact }), {})).toBe(false);
+    expect(observeSlimRoles(makeState({ team: exact }), {})).toEqual([]);
+    // Roles Slim reports beyond the requirement neither weaken nor add proof.
+    const wider = makeState({
+      team: team(
+        { ...exact.agentModels, reviewer: "provider-c/model-c" },
+        { ...exact.agentVariants, reviewer: "low" },
+      ),
+    });
+    expect(slimRolesProve(wider, roles)).toBe(true);
+    expect(slimRolesProve(wider, { ...roles, reviewer: { model: "provider-c/model-c", variant: "low" } }))
+      .toBe(true);
+    expect(slimRolesProve(wider, { ...roles, reviewer: { model: "provider-c/model-c", variant: "high" } }))
+      .toBe(false);
+  });
+
+  test("a role named like an inherited property is not mistaken for a Slim report", () => {
+    const inherited: SlimRoleRequirements = {
+      constructor: { model: "provider-a/model-a", variant: "high" },
+    };
+    const plain = JSON.parse(JSON.stringify(makeState({ team: exact }))) as SlimPresetState;
+    expect(observeSlimRoles(plain, inherited)).toEqual([{
+      role: "constructor", status: "missing",
+      expected: { model: "provider-a/model-a", variant: "high" },
+      observed: { model: undefined, variant: undefined },
+    }]);
+    expect(slimRolesProve(plain, inherited)).toBe(false);
+  });
+
+  test("observations are detached from the state and the requirement", () => {
+    const state = makeState({ team: exact });
+    const before = structuredClone(state);
+    const requirements = structuredClone(roles) as SlimRoleRequirements;
+    const [observation] = observeSlimRoles(state, requirements);
+    const mutable = observation as unknown as { status: string; observed: { model: string }; expected: { variant: string } };
+    mutable.status = "mismatch";
+    mutable.observed.model = "provider-x/model-x";
+    mutable.expected.variant = "changed";
+    expect(state).toEqual(before);
+    expect(requirements).toEqual(roles);
+    expect(statuses(state)).toEqual(["match", "match"]);
   });
 });

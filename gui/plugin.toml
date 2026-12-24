@@ -1,0 +1,7 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "trophilot"
+name = "Trophilot"
+version = "0.0.0"
+contract = "1.22"
+entry = "init.ts"
+capabilities = ["server-rpc"]

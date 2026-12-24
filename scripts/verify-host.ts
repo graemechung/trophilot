@@ -3,12 +3,15 @@
  *
  * 1. synthetic-pack: freshly packs the exact current package with
  *    `bun pm pack --ignore-scripts` into a temporary directory, checks the
- *    archive contents and checksums against the build output in `dist/`,
+ *    archive contents and checksums against `dist/` and direct `gui/` sources,
  *    then loads the extracted package BY NAME AND SUBPATH in a temporary
  *    consumer subprocess (no auto-install; only symlinks) under a whitelist
- *    environment with a synthetic setup context. This proves the packed
- *    files and typed subpath entries are loadable. It is NOT real-host
- *    compatibility evidence. `bun run verify:pack` runs only this layer.
+ *    environment with a synthetic setup context and a version 2 policy: one
+ *    automatic evaluation through the prompt hook, then a correlated status
+ *    through the registered handlers the window calls. This proves the
+ *    packed files and typed subpath entries are loadable. It is NOT
+ *    real-host compatibility evidence. `bun run
+ *    verify:pack` runs only this layer.
  * 2. real-host: never launches a real host, plugin peer, service or live
  *    environment from here. This script implements no live executor, so this
  *    layer fails closed with BLOCKED. Real-host acceptance requires a
@@ -23,7 +26,8 @@
  * Verified with Bun 1.4.5; after a dependency change run
  * `bun install --frozen-lockfile --ignore-scripts` first. `EXPECTED_ENTRIES`
  * must list exactly the packed files: the manifest, the license and readme
- * that packing always includes, and the build output in `dist/`.
+ * that packing always includes, `gui/` and the build output in `dist/`.
+ * This checks GUI distribution, not loading or behavior in Rune.
  *
  * This script and `scripts/restart.ts` are retained local execution contracts;
  * their gates belong to this repository.
@@ -107,6 +111,13 @@ const EXPECTED_ENTRIES = [
   "package/LICENSE",
   "package/README.md",
   "package/package.json",
+  "package/gui/plugin.toml",
+  "package/gui/init.ts",
+  "package/gui/controller.ts",
+  "package/gui/validate.ts",
+  "package/gui/model.ts",
+  "package/gui/view.ts",
+  "package/gui/tsconfig.json",
   "package/dist/dcp.js",
   "package/dist/handoff.js",
   "package/dist/host.js",
@@ -138,8 +149,8 @@ const EXPECTED_ENTRIES = [
   "package/dist/types/slim.ts",
   "package/dist/types/trusted-file.ts",
 ];
-const EXPECTED_DIST_FILES = EXPECTED_ENTRIES.filter((entry) =>
-  entry.startsWith("package/dist/"),
+const EXPECTED_PLUGIN_FILES = EXPECTED_ENTRIES.filter((entry) =>
+  entry.startsWith("package/dist/") || entry.startsWith("package/gui/"),
 ).map((entry) => entry.slice("package/".length));
 
 type AnyRecord = Record<string, any>;
@@ -253,28 +264,31 @@ function dcpSnapshotFixture() {
 /** Synthetic RPC client dispatching by definition id, like the real host client shape. */
 function syntheticRpc(calls: string[] = []) {
   let boundPreset = "verify";
+  // The team Slim would report for a preset the synthetic policy maps. A
+  // mapped name alone proves nothing: the entry needs every critical role's
+  // exact model and variant on the write receipt and on an independent read.
+  const teams: Record<string, AnyRecord> = {
+    packed: {
+      agentModels: { deep: "zhipuai-coding-plan/glm-5.4" },
+      agentVariants: { deep: "max" },
+      inheritance: {},
+    },
+  };
+  const state = (sessionID: string) => ({
+    sessionID,
+    status: "bound",
+    presetName: boundPreset,
+    selection: "explicit",
+    affects: "future-children-only",
+    ...(boundPreset in teams ? { team: teams[boundPreset] } : {}),
+  });
   const handlers = new Map<string, (input: any) => unknown>([
-    [
-      "oh-my-opencode-slim.session-preset.v1.read",
-      (input) => ({
-        sessionID: input?.sessionID ?? SESSION_ID,
-        status: "bound",
-        presetName: boundPreset,
-        selection: "explicit",
-        affects: "future-children-only",
-      }),
-    ],
+    ["oh-my-opencode-slim.session-preset.v1.read", (input) => state(input?.sessionID ?? SESSION_ID)],
     [
       "oh-my-opencode-slim.session-preset.v1.apply",
       (input) => {
         boundPreset = input.presetName;
-        return {
-          sessionID: input.sessionID,
-          status: "bound",
-          presetName: boundPreset,
-          selection: "explicit",
-          affects: "future-children-only",
-        };
+        return state(input.sessionID);
       },
     ],
     [
@@ -451,23 +465,67 @@ async function loadCheckMode(): Promise<void> {
   }
   if (calls.length) fail("default plugin performed an unsolicited backend read");
 
-  // The parent provides a dedicated config tree. A partial SDK fake above
-  // cannot activate writes; this complete one must actually compose policy.
+  // The parent provides a version 2 config tree. A partial SDK fake above
+  // cannot activate writes; this complete one must actually compose policy:
+  // one automatic evaluation proves the critical team on the write receipt
+  // and on an independent read, then a correlated status publishes that
+  // policy and evidence through the registered handlers the window calls.
   rejectHook = false;
   const configuredCalls: string[] = [];
   const register = async () => ({ dispose: async () => {} });
+  let controls: AnyRecord | undefined;
   const release = await plugin.setup({
     ...syntheticCtx,
     storage: { get: async () => undefined, set: async () => fail("unexpected persistence") },
     command: { transform: register },
     tool: { transform: register, hook: register },
-    rpc: Object.assign(syntheticRpc(configuredCalls), { register }),
+    rpc: Object.assign(syntheticRpc(configuredCalls), {
+      register: async (definition: unknown, handlers: AnyRecord) => {
+        if (definition !== indexMod["trophilotRpc"]) fail("unexpected control RPC definition");
+        controls = handlers;
+        return register();
+      },
+    }),
   });
   for (const callback of activeCallbacks) await callback({ sessionID: SESSION_ID });
-  await release();
   const slim = "oh-my-opencode-slim.session-preset.v1";
-  if (configuredCalls.join(",") !== `${slim}.read,${slim}.apply,${slim}.read` ||
-      activeCallbacks.size !== 0) fail("configured packed setup did not apply and confirm exactly once");
+  if (configuredCalls.join(",") !== `${slim}.read,${slim}.apply,${slim}.read`) {
+    fail("configured packed setup did not apply and confirm exactly once");
+  }
+
+  if (Object.keys(controls ?? {}).sort().join(",") !== "applyOnce,auto,preview,status") {
+    fail("packed control RPC did not register exactly its four methods");
+  }
+  let status: AnyRecord | undefined;
+  try {
+    status = await controls?.["status"]({ sessionID: SESSION_ID, requestID: "pack-status" },
+      { signal: new AbortController().signal });
+  } finally {
+    await release();
+  }
+  if (activeCallbacks.size !== 0) fail("configured packed setup did not release its prompt hook");
+  if (configuredCalls.length !== 4 || configuredCalls[3] !== `${slim}.read`) {
+    fail("correlated status did not read Slim once and write nothing");
+  }
+  const recent = status?.recent?.[0];
+  if (status?.sessionID !== SESSION_ID || status.requestID !== "pack-status" || status.enabled !== true ||
+      status.decision?.result !== "hold" || status.decision.reason !== "auto enabled" ||
+      status.recent?.length !== 1 || recent?.result !== "applied" || recent?.reason !== "rule matched" ||
+      recent?.preset !== "default" || status.policy?.version !== 2 || status.policy.fallback !== "default" ||
+      status.policy.presets?.default?.slim !== "packed" ||
+      status.policy.presets.default.roles?.deep?.model !== "zhipuai-coding-plan/glm-5.4" ||
+      status.policy.presets.default.roles.deep.variant !== "max" ||
+      status.evidence?.session !== "root" || status.evidence.model !== null ||
+      status.evidence.slim?.status !== "bound" || status.evidence.slim.presetName !== "packed" ||
+      status.evidence.roles?.length !== 1 || status.evidence.roles[0]?.role !== "deep" ||
+      status.evidence.roles[0]?.status !== "match" || status.evidence.target?.preset !== "default" ||
+      status.evidence.target.reason !== "rule matched" || status.evidence.hold !== null ||
+      status.evidence.apply?.eligible !== true) {
+    fail("correlated status did not publish the version 2 policy with proving evidence");
+  }
+  // The packed wire contracts accept exactly what the packed entry produced.
+  indexMod["statusEvidenceSchema"].parse(status.evidence);
+  indexMod["trophilotRpc"].methods.status.output.parse(status);
 
   const readBackend = indexMod["readBackendState"];
   if (typeof readBackend !== "function") fail("packed root lacks readBackendState()");
@@ -605,15 +663,19 @@ async function verifySyntheticPack(base: string): Promise<string> {
   if (extracted.code !== 0) fail(`tar extraction failed (${extracted.code}): ${extracted.stderr.trim()}`);
 
   const packageDir = path.join(extractDir, "package");
+  const packedManifest = JSON.parse(readFileSync(path.join(packageDir, "package.json"), "utf8"));
+  if (packedManifest.exports?.["./gui-experimental"] !== "./gui/plugin.toml") {
+    fail("packed package does not expose the reviewed Rune manifest");
+  }
 
-  // The freshly packed files must match the current build output exactly.
-  for (const rel of EXPECTED_DIST_FILES) {
+  // The freshly packed files must match the backend build and direct GUI exactly.
+  for (const rel of EXPECTED_PLUGIN_FILES) {
     const built = path.join(projectRoot, rel);
     if (!existsSync(built)) {
-      fail(`build output missing (${rel}); run bun run build before packing`);
+      fail(`plugin file missing (${rel}); check GUI sources and backend build`);
     }
     if (sha256(path.join(packageDir, rel)) !== sha256(built)) {
-      fail(`pack checksum mismatch for ${rel}; packed file differs from build output`);
+      fail(`pack checksum mismatch for ${rel}; packed plugin differs from local file`);
     }
   }
 
@@ -674,6 +736,10 @@ declare const ctx: ReadBackendStateContext;
 const request = { sessionID: "ses_verify" };
 const setup: Function = plugin.setup;
 const controls: Promise<ControlResult> = ctx.rpc(trophilotRpc).status(request);
+import { statusEvidenceSchema, type StatusEvidence } from "trophilot";
+declare const evidence: StatusEvidence;
+const republished: StatusEvidence = statusEvidenceSchema.parse(evidence);
+const scoped: Promise<ControlResult> = ctx.rpc(trophilotRpc).status({ ...request, requestID: "verify" });
 readSession(ctx.session, request.sessionID);
 readSlimPreset(ctx, request);
 const confirmed: boolean = (await applySlimPresetAndConfirm(ctx, { ...request, presetName: "verify" })).confirmed;
@@ -717,11 +783,14 @@ readBackendState(ctx, { ...request, quota: { sessionID: "ses_other" } });
   if (types.code !== 0) fail(`consumer type-check failed: ${types.stdout}${types.stderr}`);
   copyFileSync(import.meta.path, path.join(consumerDir, "verify-host.ts"));
 
+  // A version 2 policy whose default maps the synthetic Slim preset. The
+  // packed entry rejects version 1, so nothing but this policy can apply.
   const configDir = path.join(base, "xdg-config", "trophilot");
   mkdirSync(configDir, { mode: 0o700 });
   writeFileSync(path.join(configDir, "trophilot.jsonc"), JSON.stringify({
-    version: 1, auto: true, allowedPresets: ["packed"],
-    rules: [{ preset: "packed", time: { timeZone: "UTC", start: 0, end: 1440 } }],
+    version: 2, auto: true,
+    presets: { default: { slim: "packed", roles: { deep: { model: "zhipuai-coding-plan/glm-5.4", variant: "max" } } } },
+    rules: [{ preset: "default", time: { timeZone: "UTC", start: 0, end: 1440 } }],
   }), { mode: 0o600 });
 
   const loaded = await run(

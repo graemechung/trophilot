@@ -1,14 +1,22 @@
 import type { Plugin, Rpc } from "@opencode/plugin";
 import { z } from "zod";
-import type { Control, ControlResult, RuntimeOptions } from "./control-contract";
-import { createPromptLifecycle, sessionIDSchema } from "./host";
-import type { PresetConfig } from "./presets";
+import {
+  controlSessionIDSchema,
+  statusEvidenceSchema,
+  type Control,
+  type ControlResult,
+  type RuntimeOptions,
+  type RuntimeRequestOptions,
+} from "./control-contract";
+import { createPromptLifecycle } from "./host";
+import { configSchema, type PresetConfig } from "./presets";
 import { createRuntime } from "./runtime";
 
 type Registration = Awaited<ReturnType<Plugin.Context["session"]["hook"]>>;
 
-const controlSessionID = sessionIDSchema.max(256);
-const session = z.strictObject({ sessionID: controlSessionID });
+const controlSessionID = controlSessionIDSchema;
+const requestID = z.string().min(1).max(64).regex(/^[a-zA-Z0-9-]+$/);
+const session = z.strictObject({ sessionID: controlSessionID, requestID: requestID.optional() });
 const auto = session.extend({ enabled: z.boolean() });
 const decision = z.strictObject({
   at: z.number(),
@@ -21,15 +29,24 @@ const output = z.strictObject({
   decision,
   recent: z.array(decision),
 }) satisfies z.ZodType<ControlResult>;
+const correlated = output.extend({ sessionID: controlSessionID, requestID });
+const rpcOutput = z.union([output, correlated]);
+// Only a correlated status reply carries policy and evidence. The method
+// input gains no field for either: correlation alone opts in, and evidence is
+// computed by the runtime only on that path.
+const statusOutput = z.union([
+  output,
+  correlated.extend({ policy: configSchema.nullable(), evidence: statusEvidenceSchema }),
+]);
 
 /** Trusted host clients only: RPC supplies a target, not proof of caller identity. */
 export const trophilotRpc = {
   id: "trophilot.v1",
   methods: {
-    status: { input: session, output },
-    preview: { input: session, output },
-    applyOnce: { input: session, output },
-    auto: { input: auto, output },
+    status: { input: session, output: statusOutput },
+    preview: { input: session, output: rpcOutput },
+    applyOnce: { input: session, output: rpcOutput },
+    auto: { input: auto, output: rpcOutput },
   },
   events: {},
 } as const satisfies Rpc.PortableDefinition;
@@ -74,7 +91,8 @@ export async function setupControls(
     throw new Error("Incomplete Trophilot host context");
   }
 
-  const runtime = createRuntime(ctx, load(), options);
+  const policy = load();
+  const runtime = createRuntime(ctx, policy, options);
   const registrations: Registration[] = [];
   let state: "installing" | "active" | "disposed" = "installing";
   async function cleanup() {
@@ -90,15 +108,28 @@ export async function setupControls(
     }
   }
 
-  async function control(id: string, request: Control, signal?: AbortSignal) {
+  // Evidence is detached here and returned apart from the strict public
+  // result, which stays exactly `ControlResult`: the model-facing tool, the
+  // commands and uncorrelated callers never receive it.
+  async function evaluate(
+    id: string,
+    request: Control,
+    signal?: AbortSignal,
+    options?: RuntimeRequestOptions,
+  ) {
     if (state !== "active" || signal?.aborted || !controlSessionID.safeParse(id).success) {
       throw new Error("Trophilot control unavailable");
     }
     try {
-      return output.parse(await runtime.control(id, request, signal));
+      const { evidence, ...result } = await runtime.control(id, request, signal, options);
+      return { result: output.parse(result), evidence };
     } catch {
       throw new Error("Trophilot control failed");
     }
+  }
+
+  async function control(id: string, request: Control, signal?: AbortSignal) {
+    return (await evaluate(id, request, signal)).result;
   }
 
   async function activity(id: string) {
@@ -110,17 +141,44 @@ export async function setupControls(
     }
   }
 
+  // Correlation is opt-in for trusted clients, not authentication or deduplication.
+  // Never expand the model-facing tool output or disclose policy on a failed read.
+  async function rpc(input: z.infer<typeof session>, request: Control, signal: AbortSignal) {
+    const { sessionID, requestID } = input;
+    const { result, evidence } = await evaluate(sessionID, request, signal, { evidence: Boolean(requestID) });
+    if (!requestID) return result;
+    const reply = { ...result, sessionID, requestID };
+    if (request.action !== "status") return reply;
+    const validStatus = policy
+      ? ["auto enabled", "auto disabled", "setting pending"].includes(result.decision.reason)
+      : result.decision.reason === "invalid configuration";
+    if (state !== "active" || signal.aborted || result.decision.result !== "hold" || !validStatus) {
+      throw new Error("Trophilot status unavailable");
+    }
+    try {
+      // Validate and detach even for direct calls that skip SDK output parsing.
+      // A missing or malformed report withholds the whole status.
+      return {
+        ...reply,
+        policy: policy ? configSchema.parse(policy) : null,
+        evidence: statusEvidenceSchema.parse(evidence),
+      };
+    } catch {
+      throw new Error("Trophilot status unavailable");
+    }
+  }
+
   try {
     registrations.push(await ctx.rpc.register(trophilotRpc, {
       status: async (input, { signal }) =>
-        control(parseInput(session, input).sessionID, { action: "status" }, signal),
+        rpc(parseInput(session, input), { action: "status" }, signal),
       preview: async (input, { signal }) =>
-        control(parseInput(session, input).sessionID, { action: "preview" }, signal),
+        rpc(parseInput(session, input), { action: "preview" }, signal),
       applyOnce: async (input, { signal }) =>
-        control(parseInput(session, input).sessionID, { action: "apply-once" }, signal),
+        rpc(parseInput(session, input), { action: "apply-once" }, signal),
       auto: async (input, { signal }) => {
-        const { sessionID, enabled } = parseInput(auto, input);
-        return control(sessionID, { action: "auto", enabled }, signal);
+        const parsed = parseInput(auto, input);
+        return rpc(parsed, { action: "auto", enabled: parsed.enabled }, signal);
       },
     }));
     registrations.push(await ctx.tool.transform((editor) => {

@@ -1,13 +1,34 @@
-import type {
-  Control, ControlResult, DecisionRecord, Runtime, RuntimeContext, RuntimeOptions,
+import {
+  controlSessionIDSchema,
+  nativeModelSchema,
+  type ApplyEligibility,
+  type Control,
+  type DecisionRecord,
+  type PolicyHold,
+  type PolicyTarget,
+  type Runtime,
+  type RuntimeContext,
+  type RuntimeOptions,
+  type RuntimeRequestOptions,
+  type RuntimeResult,
+  type SessionKind,
+  type StatusEvidence,
 } from "./control-contract";
-import { readSession } from "./host";
+import { readSession, type SessionInfo } from "./host";
 import { decidePreset, needsQuota, type PresetConfig } from "./presets";
-import { readQuotaSnapshot } from "./quota";
-import { applySlimPreset, readSlimPreset } from "./slim";
+import { readQuotaSnapshot, type QuotaSnapshotSuccess } from "./quota";
+import {
+  applySlimPreset,
+  observeSlimRoles,
+  readSlimPreset,
+  slimRolesProve,
+  type SlimPresetState,
+} from "./slim";
 
 interface Session {
   recent: DecisionRecord[];
+  /** Counts settled and started writes, so a concurrent read can date itself. */
+  revision: number;
   evaluation?: AbortController;
   changing?: boolean;
   disableQueued?: boolean;
@@ -57,6 +78,113 @@ async function bounded<T>(
   }
 }
 
+// Locked @opencode/schema 2.6.6 `Session.Info`: `parentID` is optional and is
+// the only root/child marker. Absent means root. A parent must be another
+// session, named with the same syntax as a control session ID; anything else
+// cannot be classified and is never written.
+export function classifySession(session: SessionInfo): SessionKind {
+  const parent = session.parentID;
+  if (parent === undefined) return "root";
+  if (!controlSessionIDSchema.safeParse(parent).success || parent === session.id) return "invalid";
+  return "child";
+}
+
+type Blocked = Extract<ApplyEligibility, { eligible: false }>["reason"];
+
+// Evidence for a reply that left before anything was observed. Fresh on every
+// call: reports are returned by reference, so no caller can corrupt a later
+// reply through an earlier one.
+function withheld(apply: Blocked = "stale", hold: PolicyHold | null = null): StatusEvidence {
+  return {
+    session: null,
+    model: null,
+    slim: { status: "unavailable" },
+    roles: null,
+    target: null,
+    hold,
+    apply: { eligible: false, reason: apply },
+  };
+}
+
+// Wire bounds mirror the policy: only safe identifiers are shown, and an
+// unsafe value is withheld whole rather than truncated or rewritten.
+const identifier = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const modelRef = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const shown = (value: unknown, pattern: RegExp): string | null =>
+  typeof value === "string" && pattern.test(value) ? value : null;
+
+// The session's current native model is separate evidence from the binding
+// future children would inherit. Unknown or unsafe parts withhold the whole.
+function nativeModel(model: SessionInfo["model"]): StatusEvidence["model"] {
+  const checked = nativeModelSchema.safeParse(model);
+  return checked.success ? checked.data : null;
+}
+
+const holds: readonly PolicyHold[] = [
+  "quota unavailable",
+  "invalid time",
+  "no matching rule",
+  "invalid configuration",
+];
+const holdReason = (reason: string): PolicyHold =>
+  holds.find((hold) => hold === reason) ?? "invalid configuration";
+
+type Selected = {
+  readonly name: PolicyTarget["preset"];
+  readonly preset: PresetConfig["presets"]["default"];
+};
+
+// Only the policy's own preset names resolve. A decision naming anything else
+// is a configuration fault and never reaches a write.
+function targetPreset(config: PresetConfig, name: string): Selected | undefined {
+  if (name !== "default" && name !== "gpt-led") return;
+  const preset = config.presets[name];
+  return preset ? { name, preset } : undefined;
+}
+
+// Proof needs the same session, a bound state, the mapped name and the exact
+// model and variant of every critical role. Less than that never counts as
+// unchanged, as a receipt, as a read-back, or as a binding a child may switch.
+// It is still only what Slim reports for future children, not what the host
+// dispatches.
+function provesTarget(
+  sessionID: string,
+  selected: Selected,
+  state: SlimPresetState | undefined,
+): boolean {
+  return state !== undefined && state.sessionID === sessionID && state.status === "bound" &&
+    state.presetName === selected.preset.slim && slimRolesProve(state, selected.preset.roles);
+}
+
+type BlockReason = "child unbound" | "child bound" | "evidence mismatch";
+interface Block {
+  readonly result: "hold" | "failed";
+  readonly reason: BlockReason;
+}
+
+// A child's binding is its own session's future team, never its parent's. It
+// may switch only a binding the policy knows and Slim proves: a configured
+// preset's mapped name with that preset's exact critical roles. An unbound
+// child has nothing to switch. A name the policy does not map, or a mapped
+// name without its roles, is not this session's to change and blocks closed.
+function childBlock(config: PresetConfig, sessionID: string, state: SlimPresetState): Block | undefined {
+  if (state.status !== "bound") return { result: "hold", reason: "child unbound" };
+  for (const name of ["default", "gpt-led"] as const) {
+    const found = targetPreset(config, name);
+    if (!found || found.preset.slim !== state.presetName) continue;
+    return provesTarget(sessionID, found, state) ? undefined
+      : { result: "failed", reason: "evidence mismatch" };
+  }
+  return { result: "hold", reason: "child bound" };
+}
+
+// The status word for each way a child is not written.
+const eligibilityOf: Record<BlockReason, Blocked> = {
+  "child unbound": "unbound child",
+  "child bound": "child bound",
+  "evidence mismatch": "evidence mismatch",
+};
+
 export function createRuntime(
   ctx: RuntimeContext,
   config: PresetConfig | undefined,
@@ -65,6 +193,15 @@ export function createRuntime(
   const { now = Date.now, timeoutMs = 10_000, schedule = wake } = options;
   const lifetime = new AbortController();
   const sessions = new Map<string, Session>();
+  // In-flight status fences, by session. Creation is marked here because a
+  // session created and evicted again during one status would otherwise
+  // leave that status looking at the same absent snapshot it started with.
+  const statusFences = new Map<string, Set<{ changed: boolean }>>();
+
+  function markStatusFences(id: string) {
+    const fences = statusFences.get(id);
+    if (fences) for (const fence of fences) fence.changed = true;
+  }
 
   function track(id: string, promote: boolean): Session | undefined {
     const existing = sessions.get(id);
@@ -78,7 +215,8 @@ export function createRuntime(
       idle[1].cancel?.();
       sessions.delete(idle[0]);
     }
-    const session = existing ?? { recent: [] };
+    const session = existing ?? { recent: [], revision: 0 };
+    if (!existing) markStatusFences(id);
     sessions.set(id, session);
     return session;
   }
@@ -125,27 +263,78 @@ export function createRuntime(
     request: Control | { action: "activity" },
     caller?: AbortSignal,
     polling = false,
-  ): Promise<ControlResult> {
+    options: RuntimeRequestOptions = {},
+  ): Promise<RuntimeResult> {
     const { action } = request;
     const readOnly = action === "preview" || action === "status";
+    // Evidence is computed only for a status a trusted, correlated caller
+    // asked about. The model-facing tool never asks.
+    const inspect = action === "status" && options.evidence === true;
     let enabled = false;
     let session = sessions.get(sessionID);
+    // A status never creates a tracked session, so fence the whole setting
+    // and evidence observation on this session alone: snapshot its identity
+    // and revision before the first await (absent is its own snapshot). A
+    // creation, eviction/recreation, revision move or pending setting change
+    // for this session during the read makes the setting it started with
+    // obsolete, even when that read later resolves with the old value; other
+    // sessions are never consulted.
+    const fencedSession = action === "status" ? session : undefined;
+    const fencedRevision = fencedSession?.revision;
+    let fence: { changed: boolean } | undefined;
+    if (action === "status") {
+      fence = { changed: false };
+      let fences = statusFences.get(sessionID);
+      if (!fences) statusFences.set(sessionID, fences = new Set<{ changed: boolean }>());
+      fences.add(fence);
+    }
+    const settingFenced = (): boolean => {
+      if (action !== "status") return false;
+      const current = sessions.get(sessionID);
+      return fence?.changed === true || current !== fencedSession || current?.revision !== fencedRevision ||
+        current?.changing === true || current?.saving === true || current?.disableQueued === true;
+    };
+    // Every run path returns through finish(), so the fence's lifetime is
+    // exactly the reply's.
+    const releaseFence = () => {
+      if (!fence) return;
+      const fences = statusFences.get(sessionID);
+      fences?.delete(fence);
+      if (fences?.size === 0) statusFences.delete(sessionID);
+      fence = undefined;
+    };
     let verified = false;
     let remember = false;
-    function finish(result: DecisionRecord["result"], reason: string, preset?: string): ControlResult {
+    let report: StatusEvidence | undefined;
+    function finish(result: DecisionRecord["result"], reason: string, preset?: string): RuntimeResult {
+      releaseFence();
       const decision = { at: now(), result, reason, ...(preset ? { preset } : {}) };
       if (remember && session && !lifetime.signal.aborted) {
         session.recent = [decision, ...session.recent].slice(0, historyLimit);
       }
       const recent = verified ? session?.recent.map(d => ({ ...d })) ?? [] : [];
-      return { enabled: enabled && !session?.disableQueued, decision: { ...decision }, recent };
+      // A reply that left before a report exists says so instead of guessing.
+      const evidence = inspect ? report ?? withheld() : undefined;
+      return {
+        enabled: enabled && !session?.disableQueued,
+        decision: { ...decision },
+        recent,
+        ...(evidence ? { evidence } : {}),
+      };
     }
     if (lifetime.signal.aborted || caller?.aborted) return finish("hold", "cancelled");
-    if (!config || typeof config.auto !== "boolean") return finish("hold", "invalid configuration");
+    if (!config || typeof config.auto !== "boolean") {
+      if (inspect) report = withheld("invalid", "invalid configuration");
+      return finish("hold", "invalid configuration");
+    }
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2 ** 31 - 1) {
+      if (inspect) report = withheld("invalid");
       return finish("hold", "invalid timeout");
     }
-    if (typeof sessionID !== "string" || !sessionID.trim()) return finish("hold", "invalid session");
+    if (typeof sessionID !== "string" || !sessionID.trim()) {
+      if (inspect) report = withheld("invalid");
+      return finish("hold", "invalid session");
+    }
     if (!readOnly && action !== "auto" && action !== "apply-once" && action !== "activity") {
       return finish("hold", "invalid control");
     }
@@ -164,12 +353,15 @@ export function createRuntime(
       }
       if (action === "auto") {
         session.changing = true;
+        session.revision += 1;
         session.evaluation?.abort();
         stopPolling(session);
       } else if (session.evaluation || session.applying) {
         return finish("hold", "evaluation busy");
       }
     }
+    // Narrowed once: the hoisted inspector below does not inherit it.
+    const policy = config;
     const evaluation = new AbortController();
     if (!readOnly && action !== "auto") session!.evaluation = evaluation;
     const signal = AbortSignal.any([lifetime.signal, evaluation.signal, ...(caller ? [caller] : [])]);
@@ -185,15 +377,37 @@ export function createRuntime(
       // A previously enabled session stays subscribed across transient
       // verification or storage failures. Only a known false stops it.
       if (polling) poll(sessionID, session!);
-      verified = (await step(signal => readSession(ctx.session, sessionID, { signal }))).ok;
-      if (!verified) return finish("failed", "session unavailable");
+      const read = await step(signal => readSession(ctx.session, sessionID, { signal }));
+      verified = read.ok;
+      if (!read.ok) return finish("failed", "session unavailable");
       remember = !readOnly;
+      // Identity is exact by now (the reader enforces it). Classification is
+      // required before anything else: a session that is neither root nor
+      // child is never written, whatever the control.
+      const kind = classifySession(read.session);
+      if (kind === "invalid" && action !== "status") return finish("hold", "invalid session");
       enabled = await setting();
       signal.throwIfAborted();
       if (action === "status") {
-        if (session?.disableQueued || session?.changing || session?.saving) {
+        if (settingFenced()) {
           enabled = false;
+          if (inspect) report = { ...withheld(), session: kind, model: nativeModel(read.session.model) };
           return finish("hold", "setting pending");
+        }
+        if (inspect) {
+          report = kind === "invalid"
+            ? { ...withheld("invalid"), session: "invalid" }
+            : await inspectSession(read.session, kind);
+          // The setting moved while evidence was read. Neither that report
+          // nor the enabled/reason from the earlier setting read is current,
+          // so discard the report for the same withheld pending shape as
+          // above: a decided target, hold, child block or eligibility from
+          // the raced observation must not leak into a pending reply.
+          if (settingFenced()) {
+            enabled = false;
+            report = { ...withheld(), session: kind, model: nativeModel(read.session.model) };
+            return finish("hold", "setting pending");
+          }
         }
         return finish("hold", enabled ? "auto enabled" : "auto disabled");
       }
@@ -202,12 +416,14 @@ export function createRuntime(
         if (state.disableQueued && request.enabled) return finish("hold", "disable queued");
         await step(async () => {
           state.saving = true;
+          state.revision += 1;
           try {
             await ctx.storage.set(key, request.enabled);
             // A disable already in flight also satisfies later disables.
             if (!request.enabled) state.disableQueued = false;
           } finally {
             state.saving = false;
+            state.revision += 1;
             flushDisable(sessionID, state);
           }
         });
@@ -220,13 +436,28 @@ export function createRuntime(
         if (enabled) poll(sessionID, state);
         return finish("unchanged", enabled ? "auto enabled" : "auto disabled");
       }
-      if (action === "activity") {
-        if (!enabled) {
-          stopPolling(session!);
-          return finish("hold", "auto disabled");
-        }
-        poll(sessionID, session!);
+      const readSlim = (signal: AbortSignal) => readSlimPreset(ctx, { sessionID, signal });
+      // A blocked child has no continuation: a later explicit control re-reads.
+      // A preview is read-only and stops nothing, not even a wake an earlier
+      // control armed.
+      const blockedChild = (block: Block): RuntimeResult => {
+        if (action !== "preview" && session) stopPolling(session);
+        return finish(block.result, block.reason);
+      };
+      if (action === "activity" && !enabled) {
+        stopPolling(session!);
+        return finish("hold", "auto disabled");
       }
+      if (kind === "child") {
+        // A child is judged on its own binding first, so a quota hold never
+        // hides why it cannot be written and a blocked child never keeps
+        // polling. Only the child's own session is ever read or named.
+        const binding = await step(readSlim);
+        if (!binding.ok) return finish("failed", "preset unavailable");
+        const block = childBlock(config, sessionID, binding.state);
+        if (block) return blockedChild(block);
+      }
+      if (action === "activity") poll(sessionID, session!);
       const quota = needsQuota(config)
         ? await step(signal => readQuotaSnapshot(ctx, { sessionID, signal, now, maxAgeMs: config.maxAgeMs }))
         : undefined;
@@ -234,13 +465,35 @@ export function createRuntime(
       const choose = () => decidePreset(config, now(), quota);
       const { preset, reason } = choose();
       if (!preset) return finish("hold", reason);
-      if (!config.allowedPresets.includes(preset)) return finish("hold", "preset not allowed");
-      const read = (signal: AbortSignal) => readSlimPreset(ctx, { sessionID, signal });
-      const before = await step(read);
-      if (!before.ok) return finish("failed", "preset unavailable");
+      // The Slim preset and the critical roles come from the policy's mapping
+      // of this logical preset, never from the caller or a literal.
+      const selected = targetPreset(config, preset);
+      if (!selected) return finish("hold", "invalid configuration");
+      const slimName = selected.preset.slim;
+      const proves = (state: SlimPresetState | undefined) => provesTarget(sessionID, selected, state);
+      // The last await before a write must be the write's own evidence, so the
+      // setting is re-read first and the Slim state after it. The checks below
+      // then sit next to the apply with nothing asynchronous in between, and a
+      // binding that moved during the setting read is read as it is now. A
+      // disable that lands during the final read still stops the write: every
+      // disable aborts this evaluation before it saves the setting.
       if (action !== "preview") {
         enabled = false;
         enabled = await setting();
+      }
+      const before = await step(readSlim);
+      if (!before.ok) return finish("failed", "preset unavailable");
+      // A child's binding may have moved while quota and the setting were read.
+      // It is checked again here, next to the write.
+      if (kind === "child") {
+        const block = childBlock(config, sessionID, before.state);
+        if (block) return blockedChild(block);
+      }
+      const proven = proves(before.state);
+      // Already bound to the mapped name but the critical roles are missing or
+      // wrong: the name alone proves nothing, so fail closed, no write.
+      if (!proven && before.state.status === "bound" && before.state.presetName === slimName) {
+        return finish("failed", "evidence mismatch");
       }
       signal.throwIfAborted();
       if (action === "activity" && !enabled) {
@@ -248,9 +501,7 @@ export function createRuntime(
         return finish("hold", "auto disabled");
       }
       if (choose().preset !== preset) return finish("hold", "decision expired");
-      if (before.state.status === "bound" && before.state.presetName === preset) {
-        return finish("unchanged", reason, preset);
-      }
+      if (proven) return finish("unchanged", reason, preset);
       if (action === "preview") return finish("selected", reason, preset);
 
       const state = session!;
@@ -258,23 +509,25 @@ export function createRuntime(
       try {
         const receipt = await step(async signal => {
           state.applying = true;
+          state.revision += 1;
           try {
-            return await applySlimPreset(ctx, { sessionID, presetName: preset, signal });
+            return await applySlimPreset(ctx, { sessionID, presetName: slimName, signal });
           } finally {
             state.applying = false;
+            state.revision += 1;
             drain(sessionID, state);
           }
         });
-        if (!receipt.ok) failure = "apply unconfirmed";
+        if (!receipt.ok || !proves(receipt.state)) failure = "apply unconfirmed";
       } catch (error) {
         failure = error instanceof Timeout ? "apply timeout" : "apply interrupted";
       }
       // Even an ambiguous apply may have landed. Observe independently,
       // but a matching observation never repairs a missing receipt.
-      const observed = await bounded(timeoutMs, lifetime.signal, read);
+      const observed = await bounded(timeoutMs, lifetime.signal, readSlim);
       signal.throwIfAborted();
       if (failure) return finish("failed", failure);
-      if (!observed.ok || observed.state.status !== "bound" || observed.state.presetName !== preset) {
+      if (!observed.ok || !proves(observed.state)) {
         return finish("failed", "readback mismatch");
       }
       if (choose().preset !== preset) return finish("failed", "decision expired");
@@ -289,12 +542,89 @@ export function createRuntime(
     } finally {
       if (action === "auto") {
         session!.changing = false;
+        session!.revision += 1;
         flushDisable(sessionID, session!);
       }
       if (session?.evaluation === evaluation) {
         session.evaluation = undefined;
         drain(sessionID, session);
       }
+    }
+
+    // One bounded, read-only observation: the policy target and the binding
+    // Slim reports for this session. A report that raced a write or a moved
+    // decision is marked stale rather than presented as current. It carries
+    // identifiers only: no session, parent or project ID, no quota.
+    async function inspectSession(info: SessionInfo, kind: "root" | "child"): Promise<StatusEvidence> {
+      const watched = sessions.get(sessionID);
+      const revision = watched?.revision;
+      // A failed quota read is a policy hold, not an error: the status still
+      // reports the binding and why apply is not offered.
+      const quota = needsQuota(policy)
+        ? await step(signal => readQuotaSnapshot(ctx, { sessionID, signal, now, maxAgeMs: policy.maxAgeMs }))
+            .catch(() => undefined)
+        : undefined;
+      signal.throwIfAborted();
+      const fresh: QuotaSnapshotSuccess | undefined = quota?.ok ? quota : undefined;
+      const decision = decidePreset(policy, now(), fresh);
+      const selected = decision.preset ? targetPreset(policy, decision.preset) : undefined;
+      let state: SlimPresetState | undefined;
+      try {
+        const slim = await step(signal => readSlimPreset(ctx, { sessionID, signal }));
+        if (slim.ok) state = slim.state;
+      } catch {
+        // Unavailable, as reported below; an abort is rethrown next.
+      }
+      signal.throwIfAborted();
+      const after = sessions.get(sessionID);
+      const stale = settingFenced() || (after !== undefined &&
+          (after !== watched || after.revision !== revision || after.evaluation !== undefined ||
+            after.changing || after.saving || after.applying || after.disableQueued)) ||
+        decidePreset(policy, now(), fresh).preset !== decision.preset;
+      const bound = state?.status === "bound" ? state : undefined;
+      const hold: PolicyHold | null = selected ? null
+        : decision.preset ? "invalid configuration" : holdReason(decision.reason);
+      // Apply eligibility mirrors the write path: a child is judged on its own
+      // binding first, then the target, the freshness of this report, whether
+      // the binding could be read, and the evidence a root needs not to fail
+      // closed. An eligible status therefore never hides a blocked write.
+      const child = state && kind === "child" ? childBlock(policy, sessionID, state) : undefined;
+      const blocked: Blocked | undefined = child
+        ? eligibilityOf[child.reason]
+        : !selected
+          ? (hold === "invalid configuration" ? "invalid" : "no target")
+          : stale
+            ? "stale"
+            : !state
+              ? "unavailable"
+              : bound && bound.presetName === selected.preset.slim && !provesTarget(sessionID, selected, bound)
+                ? "evidence mismatch"
+                : undefined;
+      const apply: ApplyEligibility = blocked ? { eligible: false, reason: blocked } : { eligible: true };
+      return {
+        session: kind,
+        model: nativeModel(info.model),
+        slim: bound
+          ? { status: "bound", presetName: shown(bound.presetName, identifier) }
+          : state ? { status: "unbound" } : { status: "unavailable" },
+        // Observed parts are shown only when they are safe; the status stays.
+        roles: selected && bound ? observeSlimRoles(bound, selected.preset.roles).map((role) => ({
+          role: role.role,
+          status: role.status,
+          expected: role.expected,
+          observed: {
+            model: shown(role.observed.model, modelRef),
+            variant: shown(role.observed.variant, identifier),
+          },
+        })) : null,
+        target: selected ? {
+          preset: selected.name,
+          reason: decision.reason === "rule matched" ? "rule matched" : "fallback",
+          slim: selected.preset.slim,
+        } : null,
+        hold,
+        apply,
+      };
     }
   }
 
@@ -303,8 +633,8 @@ export function createRuntime(
   }
 
   return {
-    control(id, request, signal) {
-      return run(id, request, signal);
+    control(id, request, signal, options) {
+      return run(id, request, signal, false, options);
     },
     activity,
     dispose() {

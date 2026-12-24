@@ -17,6 +17,11 @@ import { z } from "zod";
  * children only; it never writes config and never changes the current
  * session's native model.
  *
+ * A read state, including its `team`, only describes the binding that future
+ * children would inherit. It is evidence of what Slim reports, never a claim
+ * about which model the host dispatches; `observeSlimRoles` and
+ * `slimRolesProve` compare that report against a policy team and nothing more.
+ *
  * Nothing here throws for a rejected request, a failed RPC call, an invalid
  * receipt, a step that outlives its bound, or cancellation: callers get an
  * `ok`-discriminated result with a specific failure reason instead.
@@ -167,6 +172,75 @@ export type ReadSlimPresetResult =
 export type ApplySlimPresetResult =
   | { readonly ok: true; readonly state: SlimPresetState }
   | SlimFailure;
+
+/** What a policy requires of one critical role: the exact model and variant. */
+export interface SlimRoleRequirement {
+  readonly model: string;
+  readonly variant: string;
+}
+
+/** Every critical role of a policy preset, keyed by role name. */
+export type SlimRoleRequirements = Readonly<Record<string, SlimRoleRequirement>>;
+
+/** How one required role looks in a state Slim reported. */
+export interface SlimRoleObservation {
+  readonly role: string;
+  /** `match` only for exactly the required model and variant. */
+  readonly status: "match" | "mismatch" | "missing";
+  /** What the policy required of this role. */
+  readonly expected: {
+    readonly model: string;
+    readonly variant: string;
+  };
+  /** Raw Slim values; a role Slim does not report has both parts `undefined`. */
+  readonly observed: {
+    readonly model: string | undefined;
+    readonly variant: string | undefined;
+  };
+}
+
+// Own properties only: a role named like `constructor` must not resolve to
+// something inherited and masquerade as a Slim report.
+function own(record: Record<string, string> | undefined, role: string): string | undefined {
+  return record !== undefined && Object.hasOwn(record, role) ? record[role] : undefined;
+}
+
+/**
+ * Compares every required role with the team a state reports. Upstream maps
+ * role name to `provider/model` in `agentModels` and to a variant in
+ * `agentVariants`; `team` is optional, and a role absent from both maps is
+ * `missing`, never a match. Values are compared exactly.
+ */
+export function observeSlimRoles(
+  state: SlimPresetState,
+  roles: SlimRoleRequirements,
+): SlimRoleObservation[] {
+  const team = state.team;
+  return Object.entries(roles).map(([role, required]) => {
+    const model = own(team?.agentModels, role);
+    const variant = own(team?.agentVariants, role);
+    const status =
+      model === undefined && variant === undefined
+        ? "missing"
+        : model === required.model && variant === required.variant
+          ? "match"
+          : "mismatch";
+    return {
+      role,
+      status,
+      expected: { model: required.model, variant: required.variant },
+      observed: { model, variant },
+    };
+  });
+}
+
+/**
+ * `true` only when Slim reports exactly the required model and variant for
+ * every role. No roles prove nothing, so an empty requirement is `false`.
+ */
+export function slimRolesProve(state: SlimPresetState, roles: SlimRoleRequirements): boolean {
+  return Object.keys(roles).length > 0 && observeSlimRoles(state, roles).every((role) => role.status === "match");
+}
 
 function failure(
   reason: SlimFailureReason,
