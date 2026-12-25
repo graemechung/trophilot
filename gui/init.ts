@@ -1,3 +1,4 @@
+import { app } from "./app.ts";
 import plugin from "@opencode/plugin";
 import ui from "@opencode/ui";
 import { createController } from "./controller.ts";
@@ -17,6 +18,7 @@ export default plugin.defineWindow((ctx) => {
   };
   try {
     if (ctx.contract !== "1.22" && ctx.contract !== "1.23") throw Error();
+    if (typeof ctx.AddSlot === "function") return app(ctx,ui,spec);
     const changed = ctx.CreateSignal();
     if (typeof changed.Fire !== "function") throw Error();
     let disposed = false;

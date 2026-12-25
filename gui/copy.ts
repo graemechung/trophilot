@@ -1,0 +1,87 @@
+import type { WindowController } from "./controller.ts";
+import type { Reason, OperationPhase } from "./model.ts";
+export function tr(c: WindowController, en: string, zh: string) {
+  const lang = c.state.uiPrefs.language;
+  return lang === "zh-Hans" || (lang === "auto" && c.ctx.services.App.Locale?.()?.startsWith("zh")) ? zh : en;
+}
+const messages: Record<Reason, string> = {
+  BOUNDARY_UNSUPPORTED: "不支持步骤边界",
+  ACTIVITY_UNKNOWN: "活动状态未知",
+  INBOX_UNKNOWN: "收件箱状态未知",
+  INPUT_PENDING: "有输入待处理",
+  MULTIPLE_TOOLS: "多个工具正在执行",
+  TOOL_UNTRACKED: "工具未跟踪",
+  BOUNDARY_EXPIRED: "步骤边界已过期",
+  EXECUTION_CHANGED: "执行已变化",
+  MODEL_CHANGED: "模型已改变",
+  MODEL_UNAVAILABLE: "模型不可用",
+  VARIANT_UNSUPPORTED: "不支持此变体",
+  ROLE_UNPROVEN: "角色未经验证",
+  OPERATION_CONFLICT: "操作冲突",
+  JOURNAL_UNAVAILABLE: "操作日志不可用",
+  SWITCH_UNCONFIRMED: "切换未确认",
+  READBACK_MISMATCH: "回读不一致",
+  CONTINUATION_UNCONFIRMED: "继续执行未确认",
+  EXECUTION_UNCONFIRMED: "执行未确认",
+  INVALID_INPUT: "输入无效",
+  UNAUTHORIZED: "未授权",
+  CALLER_UNVERIFIED: "调用方未验证",
+  HOST_UNSUPPORTED: "主机不支持",
+  SESSION_UNAVAILABLE: "会话不可用",
+  INVALID_ANCESTRY: "会话层级无效",
+  SCOPE_MISMATCH: "范围不一致",
+  TREE_INCOMPLETE: "会话树不完整",
+  TREE_CHANGED: "会话树已变化",
+  CONFIG_INVALID: "配置无效",
+  CONFIG_UNAVAILABLE: "配置不可用",
+  REVISION_CONFLICT: "版本冲突，请核对草稿",
+  CATALOG_CHANGED: "模型目录已变化",
+  UNSAFE_TARGET: "目标不安全",
+  SYMLINK_CHANGED: "符号链接已变化",
+  WRITER_BUSY: "写入中",
+  RECOVERY_REQUIRED: "需要恢复",
+  MIGRATION_REQUIRED: "需要迁移",
+  PRESET_IN_USE: "预设正在使用",
+  BACKUP_UNAVAILABLE: "备份不可用",
+  SLIM_UNAVAILABLE: "Slim 不可用",
+  SLIM_RELOAD_UNCONFIRMED: "Slim 重载未确认",
+  EVIDENCE_MISMATCH: "证据不一致",
+  QUOTA_UNAVAILABLE: "额度不可用",
+  CONDITION_UNKNOWN: "条件未知",
+  EARLIER_UNKNOWN: "前序条件未知",
+  NO_TARGET: "没有目标",
+  OBSERVE_ONLY: "仅观察",
+  AUTO_DISABLED: "自动模式已关闭",
+  SESSION_LOCKED: "会话已锁定",
+  MODE_EXCLUDED: "模式已排除",
+  UNCHANGED: "无变化",
+  DECISION_EXPIRED: "决策已过期",
+  TIMEOUT: "超时",
+  CANCELLED: "已取消",
+  DISPOSED: "已关闭",
+  INTERNAL: "内部错误",
+};
+export function reason(c: WindowController, r?: Reason | null) {
+  if (!r) return "";
+  const en = r[0] + r.slice(1).toLowerCase().replace(/_/g, " ");
+  return tr(c, en, messages[r]);
+}
+const steps: Record<OperationPhase, [string, string]> = {
+  requested: ["Requested", "已请求"],
+  validated: ["Validated", "已验证"],
+  boundary_pending: ["Requesting step boundary", "正在请求步骤边界"],
+  armed: ["Armed", "已准备"],
+  waiting_tool: ["Waiting for the current tool", "等待工具完成"],
+  boundary_ready: ["Step boundary ready", "步骤边界就绪"],
+  switch_pending: ["Switching model", "切换模型中"],
+  switched: ["Model switched", "模型已切换"],
+  idle_switch_pending: ["Waiting for idle switch", "等待空闲切换"],
+  continuation_pending: ["Continuing", "继续中"],
+  awaiting_execution: ["Awaiting execution", "等待执行"],
+  adopted: ["Adopted", "已采用"],
+  confirmed: ["Execution confirmed", "执行已确认"],
+  blocked: ["Blocked", "已阻止"],
+  cancelled: ["Cancelled", "已取消"],
+  uncertain: ["Outcome unconfirmed", "结果未确认"],
+};
+export const phase = (c: WindowController, p: OperationPhase) => tr(c, ...steps[p]);

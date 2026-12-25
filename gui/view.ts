@@ -689,3 +689,38 @@ export function panel(
     policy && inspect(ui, policy),
   ]);
 }
+
+import type { WindowController } from "./controller.ts";
+import { presets as presetPage } from "./presets.ts";
+import { rules } from "./rules.ts";
+import { settings } from "./settings.ts";
+import { childAction, pages, pageTitle } from "./home.ts";
+import { button, scopeStrip, progress } from "./kit.ts";
+import { matches } from "./scope.ts";
+import { tr } from "./copy.ts";
+
+export function windowPanel(c: WindowController, props: PanelProps): UiNode {
+  const { ui } = c,
+    { scope, page, operations } = c.state;
+  if (!matches(scope, props) || !c.current(c.state.generation))
+    return ui.text(tr(c, "Session unavailable", "会话不可用"));
+  return ui.col({ w: "full", h: "full", pad: 10, gap: 8 }, [
+    scopeStrip(c),
+    childAction(c),
+    ui.tabs({
+      key: "tp-tabs",
+      items: pages.map((p) => ({ id: `tp-tab-${p}`, label: pageTitle(c, p) })),
+      value: `tp-tab-${page}`,
+      size: "small",
+      onChange: c.guard(({ value }: UiEvent) => {
+        const p = pages.find((p) => value === `tp-tab-${p}`);
+        if (p) c.patch({ page: p });
+      }),
+    }),
+    button(c, "tp-refresh", tr(c, "Refresh", "刷新"), () => c.refresh()),
+    ui.col({ grow: 1, scrollY: true, gap: 8 }, [
+      ...(page === "settings" ? [] : operations.map((op) => progress(c, op))),
+      page === "presets" ? presetPage(c) : page === "rules" ? rules(c, props.width ?? 320) : settings(c, false),
+    ]),
+  ]);
+}

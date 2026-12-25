@@ -1,7 +1,7 @@
 import type {
   Action, ApplyBlock, Decision, Policy, Preset, PresetName, QuotaCondition, Result, RoleEvidence, Status,
   StatusEvidence, Team, TeamCondition, TeamPolicy, TimeWindow, V2,
-} from "./model";
+} from "./model.ts";
 
 // Rune receives JSON, not a typed RPC client. Keep the accepted wire format
 // closed: no host errors, extra fields, or free-form reasons reach panel state,

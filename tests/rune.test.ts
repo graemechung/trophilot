@@ -1042,3 +1042,155 @@ test("the shipped view offers exactly what a verified status permits and shows n
     }
   });
 });
+
+test("Rune 1.22 contributions share scope, visibility and disposal without extra capabilities", async () => {
+  const setup = (await loadGui(String((await readManifest()).entry))).default;
+  const listeners = new Set<Function>();
+  function signal() {
+    const members = new Set<Function>();
+    return {
+      Connect(fn: Function) {
+        members.add(fn);
+        listeners.add(fn);
+        return {
+          Connected: true,
+          Disconnect() {
+            members.delete(fn);
+            listeners.delete(fn);
+          },
+        };
+      },
+      Fire(...args: unknown[]) {
+        for (const fn of members) fn(...args);
+      },
+    };
+  }
+  const registrations = new Map<string, any>();
+  function add(spec: any) {
+    registrations.set(spec.id, spec);
+    return {
+      Withdraw() {
+        registrations.delete(spec.id);
+      },
+    };
+  }
+  const route = { kind: "session", server: "sidecar", directory: "/synthetic", sessionId: "ses_panel" };
+  let popover = "",
+    dialog = "",
+    panel = "";
+  const calls: string[] = [];
+  const prefs = { placement: "header", language: "en" };
+  const ctx = {
+    contract: "1.22",
+    half: "window",
+    id: "trophilot",
+    Disposing: signal(),
+    CreateSignal: signal,
+    AddSlot: add,
+    AddPanel: add,
+    AddPopover: add,
+    AddComposerPill: add,
+    AddTitlebarItem: add,
+    AddSettingsPage: add,
+    AddDialog: add,
+    AddCommand: add,
+    CreateEditor: () => ({ Text: () => "", Changed: signal() }),
+    services: {
+      App: { Route: () => route, RouteChanged: signal(), VisibilityChanged: signal(), Locale: () => "en" },
+      Sessions: {
+        Routed: () => ({ id: route.sessionId, serverId: "local", directory: route.directory }),
+        Changed: signal(),
+        RoutedChanged: signal(),
+      },
+      System: { RandomId: () => crypto.randomUUID() },
+      Server: {
+        Connected: signal(),
+        OnEvent: (name: string) => {
+          expect(name).toBe("session.updated");
+          return signal();
+        },
+        async RpcAsync(_: string, method: string, input: object) {
+          expect((input as { requestID: string }).requestID).toMatch(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i);
+          if (["editorRead", "capabilities", "launchOptions"].includes(method)) globalInputs.push(input);
+          calls.push(method);
+          throw Error("private");
+        },
+      },
+      Popover: {
+        Toggle: ({ id }: any) => {
+          popover = id;
+        },
+        IsOpen: (id: string) => id === popover,
+        Close: () => {
+          popover = "";
+        },
+      },
+      Layout: {
+        OpenPanel: (id: string) => {
+          panel = id;
+        },
+      },
+      Dialog: {
+        Open: (id: string) => {
+          dialog = id;
+        },
+        Close: () => {
+          dialog = "";
+        },
+        IsOpen: (id: string) => dialog === id,
+      },
+      Store: { Value: () => ({ Get: () => prefs, Set: (v: object) => Object.assign(prefs, v), Changed: signal() }) },
+      Models: { Changed: signal() },
+      Tabs: { Open() {} },
+      Theme: { Changed: signal() },
+      I18n: { Changed: signal() },
+    },
+  };
+  const globalInputs: object[] = [];
+  setup(ctx);
+  try {
+    ctx.services.App.VisibilityChanged.Fire(false);
+    await Bun.sleep(0);
+    expect(calls).toEqual([]);
+    ctx.services.App.VisibilityChanged.Fire(true);
+    const props = { ...route, active: true, width: 320, height: 600 };
+    expect(registrations.get("indicator").at).toBe("session.header");
+    expect(registrations.get("indicator-composer").renderMenu).toBeFunction();
+    expect(registrations.get("indicator-titlebar").alwaysInTitlebar).toBe(true);
+    expect(registrations.get("home").width).toBe(380);
+    expect(registrations.get("preferences").render).toBeFunction();
+    for (const id of ["model-picker", "apply-review", "revision-conflict"])
+      expect(registrations.get(id).render).toBeFunction();
+    const indicator = registrations.get("indicator").render({}, props);
+    expect(indicator.key).toBe("tp-indicator");
+    indicator.onPress();
+    expect(popover).toBe("home");
+    expect(calls).toEqual(["panelSnapshot"]);
+    registrations.get("rules").run();
+    expect(panel).toBe("presets");
+    expect(popover).toBe("");
+    const render = () => JSON.stringify(registrations.get("presets").render({}, props));
+    expect(render()).toContain("tp-tab-rules");
+    expect(render()).not.toContain("private");
+    await Bun.sleep(0);
+    registrations.get("preferences").render();
+    await Bun.sleep(0);
+    expect(globalInputs.length).toBeGreaterThanOrEqual(2);
+    for (const input of globalInputs) expect(Object.keys(input)).toEqual(["requestID"]);
+    const beforeRoute = calls.slice();
+    const captured = registrations.get("indicator").render({}, props);
+    registrations.get("presets").onClose();
+    captured.onPress();
+    expect(popover).toBe("");
+    ctx.services.App.RouteChanged.Fire(route);
+    indicator.onPress();
+    expect(popover).toBe("");
+    ctx.Disposing.Fire();
+    indicator.onPress();
+    expect(calls).toEqual(beforeRoute);
+    expect(registrations.size).toBe(0);
+    expect(listeners.size).toBe(0);
+  } finally {
+    ctx.Disposing.Fire();
+  }
+});
