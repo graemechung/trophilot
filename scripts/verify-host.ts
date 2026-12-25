@@ -127,6 +127,16 @@ const EXPECTED_ENTRIES = [
   "package/dist/scheduling.js",
   "package/dist/slim.js",
   "package/dist/trusted-file.js",
+  "package/dist/types/activity.ts",
+  "package/dist/types/catalog.ts",
+  "package/dist/types/history.ts",
+  "package/dist/types/orchestrator.ts",
+  "package/dist/types/panel.ts",
+  "package/dist/types/phase6-contract.ts",
+  "package/dist/types/phase6-rpc.ts",
+  "package/dist/types/quota-sources.ts",
+  "package/dist/types/routing.ts",
+  "package/dist/types/session-tree.ts",
   "package/dist/types/config-file.ts",
   "package/dist/types/control-contract.ts",
   "package/dist/types/controls.ts",
@@ -494,8 +504,8 @@ async function loadCheckMode(): Promise<void> {
     fail("configured packed setup did not apply and confirm exactly once");
   }
 
-  if (Object.keys(controls ?? {}).sort().join(",") !== "applyOnce,auto,preview,status") {
-    fail("packed control RPC did not register exactly its four methods");
+  if (Object.keys(controls ?? {}).sort().join(",") !== "applyOnce,auto,backupRestore,backupSnapshot,capabilities,dryRun,editorRead,handoffStart,history,indicator,launchOptions,launchPreset,modelCatalog,operationCancel,operationReconcile,operationStatus,orchestratorSave,panelSnapshot,presetApply,presetDelete,presetDuplicate,presetSave,preview,quickHandoff,rootApplyOnce,rootAuto,rulesSave,sessionPolicySet,sessionTree,settingsSave,status,turnEvents") {
+    fail("packed control RPC did not register exactly its reviewed methods");
   }
   let status: AnyRecord | undefined;
   try {

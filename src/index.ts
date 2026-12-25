@@ -27,6 +27,7 @@ import {
 } from "./slim";
 
 export { trophilotRpc } from "./controls";
+export type { Phase6RpcMethods, Reply, Revisions, PanelSnapshot, Summary, Capabilities } from "./phase6-contract";
 // `statusEvidenceSchema` is the wire contract of a correlated status reply.
 // It is for trusted host clients; the model-facing tool never receives it.
 export { statusEvidenceSchema } from "./control-contract";

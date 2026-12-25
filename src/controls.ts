@@ -12,6 +12,8 @@ import {
 import { createPromptLifecycle } from "./host";
 import { configSchema, teamConfigSchema, type Policy } from "./presets";
 import { createRuntime } from "./runtime";
+import { phase6Methods } from "./phase6-contract";
+import { createPhase6 } from "./phase6-rpc";
 
 type Registration = Awaited<ReturnType<Plugin.Context["session"]["hook"]>>;
 
@@ -51,6 +53,7 @@ export const trophilotRpc = {
     preview: { input: session, output: rpcOutput },
     applyOnce: { input: session, output: rpcOutput },
     auto: { input: auto, output: rpcOutput },
+    ...phase6Methods,
   },
   events: {},
 } as const satisfies Rpc.PortableDefinition;
@@ -96,12 +99,14 @@ export async function setupControls(
   }
 
   const policy = load();
-  const runtime = createRuntime(ctx, policy, options);
   const registrations: Registration[] = [];
   let state: "installing" | "active" | "disposed" = "installing";
+  const phase6 = createPhase6(ctx, policy, () => state === "active", options?.now);
+  const runtime = createRuntime(ctx, policy, options, phase6.applied);
   async function cleanup() {
     if (state === "disposed") return;
     state = "disposed";
+    phase6.dispose();
     runtime.dispose();
     for (const registration of registrations.reverse()) {
       try {
@@ -136,10 +141,10 @@ export async function setupControls(
     return (await evaluate(id, request, signal)).result;
   }
 
-  async function activity(id: string) {
+  async function activity(id: string, delegation = false) {
     if (state !== "active" || !controlSessionID.safeParse(id).success) return;
     try {
-      await runtime.activity(id);
+      await (delegation ? runtime.delegation(id) : runtime.activity(id));
     } catch {
       // Scheduling failure must never block the original prompt or task.
     }
@@ -174,6 +179,7 @@ export async function setupControls(
 
   try {
     registrations.push(await ctx.rpc.register(trophilotRpc, {
+      ...phase6.handlers,
       status: async (input, { signal }) =>
         rpc(parseInput(session, input), { action: "status" }, signal),
       preview: async (input, { signal }) =>
@@ -215,9 +221,20 @@ export async function setupControls(
     }));
     // @opencode/plugin 2.6.6 SessionPrompt has no command discriminator.
     registrations.push(await ctx.session.hook("prompt", ({ sessionID }) => activity(sessionID)));
-    registrations.push(await ctx.tool.hook("execute.before", ({ tool, sessionID }) => {
-      if (tool === "task" || tool === "subagent") return activity(sessionID);
+    registrations.push(await ctx.tool.hook("execute.before", (call) => {
+      const { tool, sessionID } = call;
+      if (state === "active" && typeof ctx.event?.subscribe === "function") phase6.activity.tool(call, true);
+      if (tool === "task" || tool === "subagent") return activity(sessionID, true);
     }));
+    if (typeof ctx.event?.subscribe === "function") {
+      registrations.push(await ctx.tool.hook("execute.after", call => {
+        if (state === "active") phase6.activity.tool(call, false);
+      }));
+      registrations.push(await ctx.session.hook("experimental.idle", ({ sessionID }) => {
+        if (state === "active") phase6.activity.provisionalIdle(sessionID);
+      }));
+      phase6.activity.subscribe(ctx.event);
+    }
     state = "active";
     return cleanup;
   } catch {

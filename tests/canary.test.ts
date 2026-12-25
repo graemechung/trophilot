@@ -22,6 +22,7 @@ import { setupControls } from "../src/controls";
 import { loadPresetConfig } from "../src/config-file";
 import {
   CANONICAL_BACKEND_REGISTRATIONS,
+  CANARY_INVOCATION_KINDS,
   WITHHELD_NO_POLICY_EVIDENCE,
   policyProbeEvidence,
   probeAbsentPolicyPath,
@@ -79,7 +80,7 @@ describe("synthetic canary evidence (offline fixture only)", () => {
       stabilityClaimAllowed: false,
     });
     const established = result.established?.join("\n") ?? "";
-    expect(established).toContain("the 7 default backend registrations");
+    expect(established).toContain("the 10 default backend registrations");
     expect(established).toContain("in-flight-observed");
     expect(established).toContain("lstat probe");
     expect(established).toContain("owner uid 501");
@@ -331,6 +332,13 @@ describe("the negative control's premises, pinned to the offline plugin code", (
       return disposable(`hook:${name}`);
     };
     const ctx = {
+      event: {
+        subscribe({ signal }: { signal: AbortSignal }) {
+          registered.push({ kind: "event", id: "subscribe" });
+          signal.addEventListener("abort", () => touches.push("dispose:event"));
+          return (async function* () {})();
+        },
+      },
       session: {
         async get() { touches.push("session.get"); return { id: "ses_host_disagrees" }; },
         async hook(name: string, callback: unknown) { return hookRegistration(name, callback); },
@@ -386,7 +394,8 @@ describe("the negative control's premises, pinned to the offline plugin code", (
       [...CANONICAL_BACKEND_REGISTRATIONS].map(({ kind, id }) => ({ kind, id })).sort(byKindAndId),
     );
     // The RPC method names are the validator's own RPC invocation kinds.
-    expect(Object.keys(host.handlers()).sort()).toEqual(["applyOnce", "auto", "preview", "status"]);
+    expect(Object.keys(host.handlers()).sort()).toEqual(CANARY_INVOCATION_KINDS.slice(0, 32).sort());
+    expect(Object.keys(host.handlers()).sort()).toEqual(["applyOnce","auto","backupRestore","backupSnapshot","capabilities","dryRun","editorRead","handoffStart","history","indicator","launchOptions","launchPreset","modelCatalog","operationCancel","operationReconcile","operationStatus","orchestratorSave","panelSnapshot","presetApply","presetDelete","presetDuplicate","presetSave","preview","quickHandoff","rootApplyOnce","rootAuto","rulesSave","sessionPolicySet","sessionTree","settingsSave","status","turnEvents"]);
     expect(host.touches).toEqual([]);
     await dispose();
   });
@@ -442,6 +451,9 @@ describe("the negative control's premises, pinned to the offline plugin code", (
     const dispose = await host.setup();
     await expect(dispose()).resolves.toBeUndefined();
     expect(host.touches).toEqual([
+      "dispose:event",
+      "dispose:hook:experimental.idle",
+      "dispose:hook:execute.after",
       "dispose:hook:execute.before",
       "dispose:hook:prompt",
       "dispose:command:transform",

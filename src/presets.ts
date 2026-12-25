@@ -221,16 +221,20 @@ const teamPresetsSchema = z.strictObject({
   zhipu: teamPresetSchema.refine(mapsTo("zhipu"), { error: "zhipu must map to the zhipu Slim preset" }),
 });
 
+export const teamConditionSchema = condition.refine((when) => distinct(nodeIds(when)), {
+  error: "condition ids must be distinct within a rule",
+});
+
 // `enabled` is required: an omitted field never switches a rule on or off.
-const teamRuleSchema = z.strictObject({
+export const teamRuleSchema = z.strictObject({
   id: identifier,
   enabled: z.boolean(),
-  when: condition,
+  when: teamConditionSchema,
   then: z.discriminatedUnion("type", [
     z.strictObject({ type: z.literal("select"), preset: z.enum(TEAM_PRESETS) }),
     z.strictObject({ type: z.literal("observe") }),
   ]),
-}).refine(({ when }) => distinct(nodeIds(when)), { error: "condition ids must be distinct within a rule" });
+});
 
 /**
  * Trusted team policy, version 3. Rules are evaluated in order: one whose

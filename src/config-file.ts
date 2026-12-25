@@ -2,6 +2,12 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { parsePolicy, type Policy } from "./presets";
+import { createHash } from "node:crypto";
+
+/** Identifies only the validated setup snapshot, never a disk write precondition. */
+export function policyRevision(policy?: Policy) {
+  return policy ? createHash("sha256").update(JSON.stringify(policy)).digest("hex") : null;
+}
 
 /**
  * Setup-time snapshot only. Never search the project, accept plugin options

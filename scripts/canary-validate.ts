@@ -94,7 +94,7 @@ export const CANARY_EVIDENCE_VERSION = 1;
  * definition id, the tool or command name, the hook event name), with no
  * qualification added. A collector reports what the host was asked to
  * register, so an invented alias here would be a transcription rule to get
- * wrong. The tool hook is registered as `execute.before`.
+ * wrong. The event subscription is counted as a separate ingress.
  */
 export const CANONICAL_BACKEND_REGISTRATIONS = [
   { kind: "rpc", id: "trophilot.v1" },
@@ -104,6 +104,9 @@ export const CANONICAL_BACKEND_REGISTRATIONS = [
   { kind: "command", id: "trophilot-apply-once" },
   { kind: "hook", id: "prompt" },
   { kind: "hook", id: "execute.before" },
+  { kind: "hook", id: "execute.after" },
+  { kind: "hook", id: "experimental.idle" },
+  { kind: "event", id: "subscribe" },
 ] as const;
 
 const PHASES = ["before", "activation", "status", "withdrawal"] as const;
@@ -119,17 +122,48 @@ const SHA256 = /^[0-9a-f]{64}$/;
  * How many plugin callbacks of each kind generation G has executed,
  * cumulatively. The RPC methods are named as in `trophilotRpc`; `tool` and
  * `command` are the model-facing tool and the three fixed commands; the
- * two hooks are the `prompt` and `execute.before` registrations.
+ * hook and event counters cover every remaining ingress.
  */
 export const CANARY_INVOCATION_KINDS = [
   "status",
   "preview",
   "applyOnce",
   "auto",
+  "capabilities",
+  "indicator",
+  "panelSnapshot",
+  "sessionTree",
+  "editorRead",
+  "modelCatalog",
+  "dryRun",
+  "history",
+  "turnEvents",
+  "backupSnapshot",
+  "launchOptions",
+  "rootAuto",
+  "sessionPolicySet",
+  "rootApplyOnce",
+  "presetSave",
+  "presetDuplicate",
+  "presetDelete",
+  "presetApply",
+  "rulesSave",
+  "orchestratorSave",
+  "settingsSave",
+  "backupRestore",
+  "launchPreset",
+  "handoffStart",
+  "quickHandoff",
+  "operationStatus",
+  "operationCancel",
+  "operationReconcile",
   "tool",
   "command",
   "promptHook",
   "toolHook",
+  "afterHook",
+  "idleHook",
+  "event",
 ] as const;
 type InvocationKind = (typeof CANARY_INVOCATION_KINDS)[number];
 
@@ -1666,9 +1700,7 @@ export function syntheticCanaryEvidence(): CanaryEvidence {
   ): CanaryObservation {
     const isActive = phase === "activation" || phase === "status";
     const isWithdrawal = phase === "withdrawal";
-    const noInvocations: Record<InvocationKind, number> = {
-      status: 0, preview: 0, applyOnce: 0, auto: 0, tool: 0, command: 0, promptHook: 0, toolHook: 0,
-    };
+    const noInvocations = Object.fromEntries(CANARY_INVOCATION_KINDS.map(k => [k, 0])) as Record<InvocationKind, number>;
     return {
       phase,
       sequence,

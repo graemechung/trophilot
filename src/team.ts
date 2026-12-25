@@ -332,7 +332,7 @@ function buildRecord(
 
 /** One record for every provider and period the policy can name, known or not. */
 export function buildTeamFacts(
-  config: TeamConfig,
+  config: { maxAgeMs: number; timeZone: string },
   quota: QuotaSnapshotSuccess | undefined,
   nowMs: number,
   trigger: TeamTrigger,
@@ -369,7 +369,7 @@ export function buildTeamFacts(
 }
 
 /** Whether any enabled rule reads quota: only then is a snapshot needed. */
-export function teamNeedsQuota(config: TeamConfig): boolean {
+export function teamNeedsQuota(config: { rules: readonly { enabled: boolean; when: TeamCondition }[] }): boolean {
   const needs = (node: TeamCondition): boolean =>
     node.type === "all" || node.type === "any" ? node.children.some(needs)
     : node.type === "not" ? needs(node.child)
@@ -485,7 +485,7 @@ function unknownIds(node: TeamCondition, results: Results, ids: string[] = []): 
   return ids;
 }
 
-function evaluateRule(when: TeamCondition, facts: TeamFacts): { value: ThreeValued; unknown: string[] } {
+export function evaluateRule(when: TeamCondition, facts: TeamFacts): { value: ThreeValued; unknown: string[] } {
   const results: Results = new Map();
   const value = walk(when, facts, results);
   return { value, unknown: value === "unknown" ? unknownIds(when, results) : [] };

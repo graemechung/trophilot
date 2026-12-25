@@ -29,6 +29,11 @@ import {
   type SlimRoleRequirements,
 } from "./slim";
 import { decideTeam, teamNeedsQuota, type Decision, type TeamTrigger } from "./team";
+import type { Trigger } from "./phase6-contract";
+
+export function autoKey(policy: Policy, sessionID: string) {
+  return policy.version === 3 ? `trophilot.v3.auto.${sessionID}` : `trophilot.v1.auto.${sessionID}`;
+}
 
 interface Session {
   recent: DecisionRecord[];
@@ -260,7 +265,8 @@ export function createRuntime(
   ctx: RuntimeContext,
   config: Policy | undefined,
   options: RuntimeOptions = {},
-): Runtime {
+  onRootApplied?: (id: string, preset: string, at: number, trigger: Trigger) => void,
+): Runtime & { delegation(id: string): Promise<void> } {
   const { now = Date.now, timeoutMs = 10_000, schedule = wake } = options;
   const lifetime = new AbortController();
   const sessions = new Map<string, Session>();
@@ -331,7 +337,7 @@ export function createRuntime(
 
   async function run(
     sessionID: string,
-    request: Control | { action: "activity" },
+    request: Control | { action: "activity"; delegation?: boolean },
     caller?: AbortSignal,
     polling = false,
     options: RuntimeRequestOptions = {},
@@ -452,7 +458,7 @@ export function createRuntime(
     if (!readOnly && action !== "auto") session!.evaluation = evaluation;
     const signal = AbortSignal.any([lifetime.signal, evaluation.signal, ...(caller ? [caller] : [])]);
     const step = <T>(start: (signal: AbortSignal) => Promise<T>) => bounded(timeoutMs, signal, start);
-    const key = policy.version === 3 ? `trophilot.v3.auto.${sessionID}` : `trophilot.v1.auto.${sessionID}`;
+    const key = autoKey(policy, sessionID);
     async function setting(): Promise<boolean> {
       const value = await step(() => ctx.storage.get(key));
       if (value === undefined) return config!.auto;
@@ -618,7 +624,14 @@ export function createRuntime(
         return finish("failed", "readback mismatch");
       }
       if (!sameDecision(choose(quota), first)) return finish("failed", "decision expired");
-      return finish("applied", reason, preset);
+      const applied = finish("applied", reason, preset);
+      if (kind === "root" && onRootApplied) {
+        const cause = request.action !== "activity" ? "manual" : polling ? "minute" :
+          request.delegation ? "delegation" : "prompt";
+        try { onRootApplied(sessionID, preset, applied.decision.at, cause); }
+        catch { /* Reporting cannot change the outcome of a verified write. */ }
+      }
+      return applied;
     } catch (error) {
       if (evaluation.signal.aborted) {
         remember = false;
@@ -743,6 +756,7 @@ export function createRuntime(
       return run(id, request, signal, false, options);
     },
     activity,
+    async delegation(id) { await run(id, { action: "activity", delegation: true }); },
     dispose() {
       lifetime.abort();
       for (const session of sessions.values()) session.cancel?.();
