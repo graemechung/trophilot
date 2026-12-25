@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { acquireLegacy } from "../execution-fence";
 import { sessionIDSchema, type ModelRefInput } from "../host";
 import type { Journal } from "./journal";
 
@@ -282,6 +283,7 @@ export function createHandoffCoordinator(
     // All state below is per invocation. Only a successful whole-graph CAS
     // elects a sender, including across reconstructed coordinators.
     let dispatched = false;
+    let release: (() => void) | undefined;
     try {
       if (!ownerID || !id.safeParse(ownerID).success) reject("unauthorized");
       const parsed = handoffRequestSchema.safeParse(input);
@@ -375,6 +377,10 @@ export function createHandoffCoordinator(
 
       let r = snapshot.current;
       if (r && r.ownerID !== ownerID) reject("unauthorized");
+      const target = request.action === "begin" ? request.childID : r?.childID;
+      if (target && request.action !== "status") {
+        try { release = acquireLegacy(target); } catch { reject("conflict"); }
+      }
       if (request.action === "begin") {
         const { childID, model, pause = false } = request;
         if (r) {
@@ -465,7 +471,7 @@ export function createHandoffCoordinator(
       const reason = signal?.aborted ? "aborted" : dispatched ? "uncertain" :
         error instanceof Rejection ? error.reason : "unavailable";
       return { ok: false, reason };
-    }
+    } finally { release?.(); }
   };
   return { run };
 }

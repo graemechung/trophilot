@@ -43,7 +43,8 @@ test("stale timestamps and sequences cannot undo execution; lost coverage fences
   const disconnect = Promise.withResolvers<void>();
   const data = { sessionID: "s" };
   index.subscribe({ subscribe: ({ types }: { types: string[] }) => {
-    for (const type of ["session.inbox.enqueued", "session.tool.progress", "session.tool.input.delta"])
+    expect(types).toContain("session.inbox.enqueued");
+    for (const type of ["session.tool.progress", "session.tool.input.delta"])
       expect(types).not.toContain(type);
     return (async function* () {
       yield { type: "session.execution.started", created: 20, durable: { seq: 4 }, data };

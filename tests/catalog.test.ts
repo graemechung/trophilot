@@ -1,5 +1,18 @@
 import { expect, test } from "bun:test";
 import { modelCatalog } from "../src/catalog";
+import { ModelRef } from "../src/phase6-contract";
+test("catalog and mutation models reject traversal and path-shaped identifiers", async () => {
+  for (const id of ["../../private/synthetic/file","a..b","a/..","./name","/m","a/","a\\b","C:/path","a/b/c","a//b"]) {
+    const model = {providerID:"p",id};
+    expect(ModelRef.safeParse(model).success).toBeFalse();
+    const ctx = {
+      provider:{list: async () => ({data:[]})},
+      model:{list: async () => ({data:[{...model, enabled:true, variants:[]}]})},
+    } as never;
+    await expect(modelCatalog(ctx,{})).rejects.toThrow("CATALOG_CHANGED");
+  }
+  for (const id of ["m-v1.1","vendor/model:latest"]) expect(ModelRef.safeParse({providerID:"p",id}).success).toBeTrue();
+});
 test("catalog projects safe fields and invalidates pages on visible changes", async () => {
   const model = {
     providerID: "p", id: "m", name: "Model", variants: [{ id: "fast", settings: "private" }],

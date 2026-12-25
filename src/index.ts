@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin";
-import { loadPresetConfig } from "./config-file";
+import { configRoot, loadPresetConfig } from "./config-file";
 import { setupControls } from "./controls";
 import {
   readSession,
@@ -44,10 +44,10 @@ export type {
   StatusEvidence,
 } from "./control-contract";
 
-/** Preset controls only. Session model switching and handoff remain separate. */
+/** Only the backend supplies filesystem roots; never accept paths via RPC. */
 export const plugin = Plugin.define({
   id: "trophilot",
-  setup: (ctx) => setupControls(ctx, loadPresetConfig),
+  setup: (ctx) => setupControls(ctx, loadPresetConfig, { config: { root: configRoot() } }),
 });
 
 export default plugin;

@@ -1,3 +1,4 @@
+import { exclusive } from "./execution-fence";
 import {
   controlSessionIDSchema,
   nativeModelSchema,
@@ -266,6 +267,7 @@ export function createRuntime(
   config: Policy | undefined,
   options: RuntimeOptions = {},
   onRootApplied?: (id: string, preset: string, at: number, trigger: Trigger) => void,
+  beforeApply?: (id: string) => Promise<void>,
 ): Runtime & { delegation(id: string): Promise<void> } {
   const { now = Date.now, timeoutMs = 10_000, schedule = wake } = options;
   const lifetime = new AbortController();
@@ -604,7 +606,13 @@ export function createRuntime(
           state.applying = true;
           state.revision += 1;
           try {
-            return await applySlimPreset(ctx, { sessionID, presetName: slimName, signal });
+            const send = () => applySlimPreset(ctx, { sessionID, presetName: slimName, signal });
+            if (!beforeApply) return await send();
+            return await exclusive(sessionID, "root", () => exclusive(sessionID, "policy", async () => {
+              await beforeApply(sessionID);
+              signal.throwIfAborted();
+              return send();
+            }));
           } finally {
             state.applying = false;
             state.revision += 1;

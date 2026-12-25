@@ -27,7 +27,7 @@ function effectiveModels(draft: Draft | undefined, preset: PresetDefinition | un
   return presets.flatMap(preset => Object.values(preset.roles).flatMap(role => role.models));
 }
 
-function modelHold(models: ModelRef[], catalog?: CatalogModel[]): Reason | null {
+export function modelHold(models: ModelRef[], catalog?: CatalogModel[]): Reason | null {
   if (!models.length) return "INVALID_INPUT";
   const index = catalogIndex(catalog ?? []);
   if (!index) return "CATALOG_CHANGED";

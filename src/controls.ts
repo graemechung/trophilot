@@ -12,6 +12,7 @@ import {
 import { createPromptLifecycle } from "./host";
 import { configSchema, teamConfigSchema, type Policy } from "./presets";
 import { createRuntime } from "./runtime";
+import { recoveryPending } from "./config-transaction";
 import { phase6Methods } from "./phase6-contract";
 import { createPhase6 } from "./phase6-rpc";
 
@@ -82,7 +83,7 @@ const commands = [
 export async function setupControls(
   ctx: Plugin.Context,
   load: () => Policy | undefined,
-  options?: RuntimeOptions,
+  options?: RuntimeOptions & import("./reconcile").Phase6Options,
 ) {
   // Session-only synthetic hosts must never even attempt a user config read.
   if (!ctx.storage) {
@@ -101,8 +102,13 @@ export async function setupControls(
   const policy = load();
   const registrations: Registration[] = [];
   let state: "installing" | "active" | "disposed" = "installing";
-  const phase6 = createPhase6(ctx, policy, () => state === "active", options?.now);
-  const runtime = createRuntime(ctx, policy, options, phase6.applied);
+  const phase6 = createPhase6(ctx, policy, () => state === "active", options?.now, options);
+  const runtime = createRuntime(ctx, policy, options, phase6.applied, options?.config ? async id => {
+    const setting = await ctx.storage.get(`trophilot.policy.${id}`);
+    if ((setting !== undefined && setting !== "inherit") || recoveryPending(options.config!.root) ||
+        JSON.stringify(load()) !== JSON.stringify(policy))
+      throw new Error("Trophilot configuration changed or session locked");
+  } : undefined);
   async function cleanup() {
     if (state === "disposed") return;
     state = "disposed";
@@ -145,6 +151,7 @@ export async function setupControls(
     if (state !== "active" || !controlSessionID.safeParse(id).success) return;
     try {
       await (delegation ? runtime.delegation(id) : runtime.activity(id));
+      if (!delegation) await phase6.automatic(id, "prompt");
     } catch {
       // Scheduling failure must never block the original prompt or task.
     }
@@ -154,6 +161,17 @@ export async function setupControls(
   // Never expand the model-facing tool output or disclose policy on a failed read.
   async function rpc(input: z.infer<typeof session>, request: Control, signal: AbortSignal) {
     const { sessionID, requestID } = input;
+    if (options?.authorizeMutation && (request.action === "apply-once" || request.action === "auto")) {
+      if (state !== "active" || signal.aborted) throw new Error("Trophilot control unavailable");
+      let allowed;
+      try {
+        allowed = await options.authorizeMutation({
+          method: request.action === "auto" ? "auto" : "applyOnce", sessionID, signal,
+          requestID: requestID ?? crypto.randomUUID(), operationID: crypto.randomUUID(),
+        });
+      } catch { throw new Error("CALLER_UNVERIFIED"); }
+      if (allowed !== true) throw new Error("UNAUTHORIZED");
+    }
     const { result, evidence } = await evaluate(sessionID, request, signal, { evidence: Boolean(requestID) });
     if (!requestID) return result;
     const reply = { ...result, sessionID, requestID };
@@ -232,6 +250,9 @@ export async function setupControls(
       }));
       registrations.push(await ctx.session.hook("experimental.idle", ({ sessionID }) => {
         if (state === "active") phase6.activity.provisionalIdle(sessionID);
+      }));
+      registrations.push(await ctx.session.hook("experimental.step", async ({ sessionID }) => {
+        if (state === "active") await phase6.step(sessionID).catch(() => {});
       }));
       phase6.activity.subscribe(ctx.event);
     }

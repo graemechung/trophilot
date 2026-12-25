@@ -11,7 +11,8 @@ export const Revision = ID;
 const operationID = z.uuidv4();
 const optionalID = ID.nullable();
 export const ModelRef = obj({
-  providerID: ID, id: z.string().max(256).regex(/^[\w.:+-]+(?:\/[\w.:+-]+)*$/), variant: ID.optional(),
+  providerID: ID, id: z.string().max(256).regex(/^(?!.*\.\.)\w[\w.:+-]*(?:\/\w[\w.:+-]*)?$/)
+    .refine(value => !/^[a-z]:\//i.test(value)), variant: ID.optional(),
 });
 const model = ModelRef.nullable();
 export const Role = z.enum(["orchestrator", "coordinator", "oracle", "deep", "designer", "fixer", "explorer", "ultrabrain", "desktop"]);

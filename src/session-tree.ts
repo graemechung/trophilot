@@ -30,7 +30,7 @@ export async function sessionTree(
   ctx: Pick<Plugin.Context, "session"> & Partial<Pick<Plugin.Context, "location">>,
   currentSessionID: string, activity: (id: string) => Activity,
   signal: AbortSignal = AbortSignal.timeout(3000),
-): Promise<{ tree: Tree; revision: string }> {
+): Promise<{ tree: Tree; revision: string; ids: Map<string,string> }> {
   const chain = new Map<string, string | undefined>();
   let id = currentSessionID;
   let project: string | undefined = ctx.location?.project?.id;
@@ -107,7 +107,7 @@ export async function sessionTree(
     activity: activity(s.id), model: s.model, binding: { status: "unavailable", presetName: null },
     handoff: { available: false, reason: "BOUNDARY_UNSUPPORTED" }, pendingOperationID: null,
   }));
-  return { revision: hash, tree: {
+  return { revision: hash, ids: new Map(rows.map(row => [key(row.id), row.id])), tree: {
     rootSessionID: root.id, currentSessionID, rootKey: key(root.id), currentKey: key(currentSessionID), complete, nodes,
   } };
 }

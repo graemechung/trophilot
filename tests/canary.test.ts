@@ -80,7 +80,7 @@ describe("synthetic canary evidence (offline fixture only)", () => {
       stabilityClaimAllowed: false,
     });
     const established = result.established?.join("\n") ?? "";
-    expect(established).toContain("the 10 default backend registrations");
+    expect(established).toContain("the 11 default backend registrations");
     expect(established).toContain("in-flight-observed");
     expect(established).toContain("lstat probe");
     expect(established).toContain("owner uid 501");
@@ -452,6 +452,7 @@ describe("the negative control's premises, pinned to the offline plugin code", (
     await expect(dispose()).resolves.toBeUndefined();
     expect(host.touches).toEqual([
       "dispose:event",
+      "dispose:hook:experimental.step",
       "dispose:hook:experimental.idle",
       "dispose:hook:execute.after",
       "dispose:hook:execute.before",

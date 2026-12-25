@@ -28,11 +28,15 @@ export async function readCatalog(
     ctx.model.list({ types: ["chat"] }, { signal }), ctx.provider.list({}, { signal }),
   ]);
   // Older hosts omit the type for ordinary chat models.
-  const rows = models.data.filter(m => m.type === undefined || m.type === "chat").map(m => CatalogModel.parse({
-    providerID: m.providerID, providerLabel: providerLabel(m.providerID),
-    id: m.id, name: m.id, enabled: m.enabled, variants: m.variants.map(v => v.id),
-    defaultVariant: m.experimental?.defaultVariant ?? null,
-  }));
+  const rows = models.data.filter(m => m.type === undefined || m.type === "chat").map(m => {
+    const row = CatalogModel.safeParse({
+      providerID: m.providerID, providerLabel: providerLabel(m.providerID),
+      id: m.id, name: m.id, enabled: m.enabled, variants: m.variants.map(v => v.id),
+      defaultVariant: m.experimental?.defaultVariant ?? null,
+    });
+    if (!row.success) throw new ReadFailure("CATALOG_CHANGED");
+    return row.data;
+  });
   if (!catalogIndex(rows)) throw new ReadFailure("CATALOG_CHANGED");
   return { rows, revision: revision(rows) };
 }

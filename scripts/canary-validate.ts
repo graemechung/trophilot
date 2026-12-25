@@ -106,6 +106,7 @@ export const CANONICAL_BACKEND_REGISTRATIONS = [
   { kind: "hook", id: "execute.before" },
   { kind: "hook", id: "execute.after" },
   { kind: "hook", id: "experimental.idle" },
+  { kind: "hook", id: "experimental.step" },
   { kind: "event", id: "subscribe" },
 ] as const;
 
@@ -163,6 +164,7 @@ export const CANARY_INVOCATION_KINDS = [
   "toolHook",
   "afterHook",
   "idleHook",
+  "stepHook",
   "event",
 ] as const;
 type InvocationKind = (typeof CANARY_INVOCATION_KINDS)[number];

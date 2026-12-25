@@ -4,6 +4,10 @@ import { setupControls, trophilotRpc } from "../src/controls";
 import { phase6Methods, type Phase6RpcMethods } from "../src/phase6-contract";
 import { configSchema, teamConfigSchema, type Policy } from "../src/presets";
 import { createPhase6 } from "../src/phase6-rpc";
+import * as fs from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import type { Observation } from "../src/boundary";
 
 const policy = configSchema.parse({
   version: 2, rules: [], presets: { default: { slim: "base", roles: {
@@ -13,7 +17,210 @@ const policy = configSchema.parse({
 const scope = { sessionID: "child", requestID: "req" };
 const global = { requestID: "req" };
 const call = { signal: new AbortController().signal };
+for (const method of ["presetApply","presetSave"] as const) {
+  test(`${method}: root lock committed during Slim pre-read prevents dispatch`, () => liveFixture(method));
+}
+test("isolated live-method adapter: child parity, mutations, launch, backup, handoff and reconciliation", () => liveFixture());
+async function liveFixture(lockDuring?: "presetApply" | "presetSave") {
+  // The intentionally uncertain continuation retains its process-wide fence.
+  const child = crypto.randomUUID();
+  const scope = {sessionID:child,requestID:"req"};
+  const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(),"trophilot-rpc-")));
+  const model = { providerID:"p",id:"m",variant:"fast" };
+  const role = { model:"p/m",variant:"fast" };
+  const roles = { deep:role,designer:role,fixer:role };
+  const names = ["default","opencode-go","zhipu"];
+  const config = teamConfigSchema.parse({ version:3, timeZone:"Asia/Shanghai", rules:[],
+    presets:Object.fromEntries(names.map(slim => [slim,{ slim,roles }])),fallback:{type:"select",preset:"default"} });
+  const db = new Map();
+  const activities = new Map<string,Observation>(["root",child,"other"].map(id => [id,{
+    activity:id === "other" ? "busy" : "idle", tools:0, pending:0, generation:"g", model:null,
+  }]));
+  const session = (id:string) => ({ id, time:{}, parentID:[child,"other"].includes(id) ? "root" : undefined,
+    agent:"deep", projectID:"p", location:{ directory:dir }, model:activities.get(id)?.model ?? undefined });
+  const effects: string[] = [];
+  let stale = false;
+  let pauseRead: (() => Promise<void>) | undefined;
+  let pause: (() => Promise<void>) | undefined;
+  const read = async ({ sessionID }: {sessionID:string}) => ({
+    sessionID, status:"bound", presetName:"default", affects:"future-children-only",
+    team:{ agentModels:{deep:stale ? "p/stale" : "p/m",designer:"p/m",fixer:"p/m"},
+      agentVariants:{ deep:"fast",designer:"fast",fixer:"fast" }, inheritance:{} },
+  });
+  const ctx = {
+    storage:{ get:async (k:string) => db.get(k),set:async (k:string,v:unknown) => { db.set(k,v); } },
+    session:{ get:async ({sessionID}:{sessionID:string}) => session(sessionID),
+      list:async ({parentID}:{parentID:string}) => ({data:parentID === "root" ? [child,"other"].map(session) : [],cursor:{}}),
+      create:async () => { effects.push("create"); return session("launched"); } },
+    rpc:() => ({
+      read:async (args:{sessionID:string}) => { await pauseRead?.(); return read(args); },
+      apply:async (args:{sessionID:string}) => { effects.push(`bind:${args.sessionID}`); return read(args); },
+    }),
+    model:{ list:async () => ({data:[{...model,enabled:true,variants:[{id:"fast"}]}]}) },
+    provider:{list:async () => ({data:[]})},
+  } as unknown as Plugin.Context;
+  let authorized = true;
+  const service = createPhase6(ctx,config,()=>true,Date.now,{
+    config:{root:dir,allowedSymlinkRoots:[dir]},authorizeMutation:()=>authorized,
+    boundary:{
+      observe:async id => { await pause?.(); return {...activities.get(id)!}; },
+      switchAtBoundary:async (id,target) => { effects.push(`switch:${id}`); activities.get(id)!.model=target; },
+      continue:async id => { effects.push(`continue:${id}`); },
+    },
+  });
+  const api = service.handlers as unknown as Handlers;
+  async function run(name:string,fields:object={},success=true) {
+    const expected = (await api.panelSnapshot(scope,call)).revisions;
+    const input = {...scope,operationID:crypto.randomUUID(),expected,...fields};
+    const reply = await api[name](input,call);
+    if (success) expect({ name, error:reply.error }).toEqual({ name,error:undefined });
+    return {input,reply};
+  }
+  try {
+    fs.mkdirSync(join(dir,"trophilot"));
+    fs.mkdirSync(join(dir,"opencode"));
+    fs.writeFileSync(join(dir,"trophilot","trophilot.jsonc"),JSON.stringify(config));
+    fs.writeFileSync(join(dir,"opencode","oh-my-opencode-slim.json"),JSON.stringify({presets:{default:roles}}));
+    if (lockDuring) {
+      const {data,revisions:expected} = await api.panelSnapshot(scope,call);
+      const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+      pauseRead = () => { pauseRead = undefined; entered.resolve(); return resume.promise; };
+      const fields = lockDuring === "presetApply" ? {name:"default",target:{kind:"root"}} :
+        {preset:data.editor.presets.find((p:{name:string}) => p.name === "default")}; // applyNow omitted
+      const applying = api[lockDuring]({...scope,expected,operationID:crypto.randomUUID(),...fields},call);
+      await entered.promise;
+      try {
+        // Refresh revisions: presetSave has already committed the dual edit.
+        const locked = await run("sessionPolicySet",{sessionID:"root",policy:"locked"});
+        expect(locked.reply.ok).toBeTrue();
+        expect(db.get("trophilot.policy.root")).toBe("locked");
+      } finally { resume.resolve(); }
+      expect(await applying).toMatchObject({ok:true,data:{
+        persistence:lockDuring === "presetSave" ? "committed" : "not-requested",
+        reconciliation:"blocked",outcomes:[{result:"blocked",reason:"SESSION_LOCKED"}],
+      }});
+      expect(effects).toEqual([]);
+      return;
+    }
+    expect((await api.capabilities(global,call)).data.launcher.available).toBeTrue();
+    expect((await api.launchOptions(global,call)).data.canCreate).toBeTrue();
+    authorized = false;
+    expect((await run("rootAuto",{enabled:true},false)).reply.error.code).toBe("UNAUTHORIZED");
+    authorized = true;
+    const auto = await run("rootAuto",{enabled:true});
+    expect(db.get("trophilot.v3.auto.root")).toBeTrue();
+    expect((await api.rootAuto({ ...auto.input,requestID:"again" },call)).data).toEqual(auto.reply.data);
+    expect((await run("quickHandoff",{model,sessionID:"root"},false)).reply.error.code).toBe("SCOPE_MISMATCH");
+    expect((await api.rootAuto({...auto.input,enabled:false},call)).error.code).toBe("OPERATION_CONFLICT");
+    await run("sessionPolicySet",{policy:"locked"});
+    expect((await run("quickHandoff",{model})).reply.data.reason).toBe("SESSION_LOCKED");
+    await run("sessionPolicySet",{policy:"inherit"});
+    const editor = (await api.editorRead(global,call)).data;
+    const preset = editor.presets.find((p:{name:string}) => p.name === "default");
+    const save = await run("presetSave",{preset});
+    expect(save.reply.data.reconciliation).toBe("pending");
+    expect(effects).toEqual(["bind:root",`switch:${child}`]);
+    const pending = save.reply.data.outcomes.find((o:{result:string})=>o.result==="pending");
+    const panel = (await api.panelSnapshot(scope,call)).data;
+    expect(panel.tree.nodes.some((n:{pendingOperationID:string}) => n.pendingOperationID === pending.operationID)).toBeTrue();
+    const lookup = {...scope,operationID:pending.operationID};
+    expect((await api.operationStatus(lookup,call)).data.phase).toBe("armed");
+    await service.step("other");
+    expect(effects.slice(-2)).toEqual(["switch:other","continue:other"]);
+    expect((await api.operationReconcile(lookup,call)).data.phase).toBe("awaiting_execution");
+    const active = await run("handoffStart",{target:{kind:"root"},model});
+    expect(active.reply.data.phase).toBe("adopted");
+    expect((await api.handoffStart(active.input,call)).data.phase).toBe("adopted");
+    activities.get(child)!.activity="busy";
+    const handoff = await run("quickHandoff",{model:{providerID:"p",id:"m"}});
+    expect((await api.operationCancel({...scope,operationID:handoff.input.operationID},call)).data.phase).toBe("cancelled");
+    await run("quickHandoff",{model:{providerID:"p",id:"m"}});
+    const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+    pause = () => { entered.resolve(); return resume.promise; };
+    const step = service.step(child);
+    await entered.promise;
+    await run("sessionPolicySet",{policy:"locked"});
+    pause = undefined;
+    resume.resolve();
+    const beforeLock = effects.length;
+    expect(await step).toMatchObject({phase:"blocked",reason:"SESSION_LOCKED"});
+    expect(effects.length).toBe(beforeLock);
+    await run("sessionPolicySet",{policy:"inherit"});
+    stale=true;
+    const staleResult = await run("presetApply",{name:"default",target:{kind:"root"}});
+    expect(staleResult.reply.data.outcomes[0].reason).toBe("SLIM_RELOAD_UNCONFIRMED");
+    stale=false;
+    await run("rootApplyOnce");
+    await run("presetDuplicate",{sourceName:"default",newName:"additional"});
+    await run("presetDelete",{name:"additional"});
+    await run("rulesSave",{value:editor.team});
+    const orchestrate = async (mode: string) => run("orchestratorSave",{value:{
+      version:3,mode,enabled:true,rules:[],fallback:{providerID:"p",id:"m"},
+    }});
+    const before = effects.length;
+    service.activity.observe("root","idle");
+    await orchestrate("new-only");
+    await service.automatic("root","idle");
+    expect(effects.length).toBe(before);
+    await orchestrate("idle-and-new");
+    await service.automatic("root","idle");
+    expect(effects.slice(before)).toEqual(["switch:root"]);
+    activities.get("root")!.model=model;
+    activities.get("root")!.activity="busy";
+    service.activity.observe("root","busy");
+    await service.automatic("root","prompt");
+    expect((await api.panelSnapshot(scope,call)).data.activeOperations).toHaveLength(1);
+    await orchestrate("active-handoff");
+    await service.automatic("root","prompt");
+    expect((await api.panelSnapshot(scope,call)).data.activeOperations).toHaveLength(2);
+    await run("rootAuto",{enabled:false});
+    expect((await service.step("root"))?.reason).toBe("AUTO_DISABLED");
+    expect(effects.slice(before)).toEqual(["switch:root"]);
+    await run("orchestratorSave",{value:{version:3,mode:"new-only",enabled:false,rules:[],fallback:null}});
+    await run("settingsSave",{value:editor.settings});
+    const launch = await run("launchPreset",{presetName:"default",mode:"locked"});
+    expect(launch.reply.data.state).toBe("verified");
+    expect(db.get("trophilot.policy.launched")).toBe("locked");
+    const pendingContinue = await run("quickHandoff",{model:{providerID:"p",id:"m"}});
+    expect(pendingContinue.reply.data.phase).toBe("armed");
+    const observing = Promise.withResolvers<void>(), unlock = Promise.withResolvers<void>();
+    let observations = 0;
+    pause = async () => {
+      if (++observations === 3) { observing.resolve(); await unlock.promise; }
+    };
+    const beforeContinue = effects.length;
+    const continuing = service.step(child);
+    await observing.promise;
+    await run("sessionPolicySet",{policy:"locked"});
+    unlock.resolve();
+    expect(await continuing).toMatchObject({phase:"uncertain", reason:"SESSION_LOCKED"});
+    expect(effects.slice(beforeContinue)).toEqual([`switch:${child}`]);
+    const entries = (await api.backupSnapshot(global,call)).data.entries;
+    await run("backupRestore",{backupID:entries.at(-1).id});
+    expect((await api.editorRead(global,call)).data.diskVersion).toBe(3);
+  } finally {
+    service.dispose();
+    fs.rmSync(dir,{recursive:true});
+  }
+}
 type Handlers = Record<string, (input: unknown, options: typeof call) => Promise<any>>;
+test("legacy mutations cannot bypass installed authorization; reads remain available", async () => {
+  const {ctx,handlers,writes} = fixture();
+  const methods: string[] = [];
+  const close = await setupControls(ctx,()=>policy,{authorizeMutation: ({method}) => {
+    methods.push(method);
+    if (method === "applyOnce") throw Error("private");
+    return false;
+  }});
+  try {
+    await handlers.status(scope,call);
+    await handlers.preview(scope,call);
+    await expect(handlers.auto({...scope,enabled:true},call)).rejects.toThrow("UNAUTHORIZED");
+    await expect(handlers.applyOnce(scope,call)).rejects.toThrow("CALLER_UNVERIFIED");
+    expect(methods).toEqual(["auto","applyOnce"]);
+    expect(writes).toEqual([]);
+  } finally { await close(); }
+});
 function fixture(fail?: string, saved: Policy = policy) {
   const handlers: Handlers = {};
   const released: string[] = [];
@@ -191,7 +398,7 @@ test("root applies recorded before discovery correlate with current tree and pan
   expect(panel.recent[0].nodeKey).toBe(panel.tree.rootKey);
   phase.dispose();
 });
-test("all reserved methods reject without side effects", async () => {
+test("without configured persistence all reserved methods reject without side effects", async () => {
   const { handlers, setup, reads, writes } = fixture();
   const dispose = await setup();
   const operationID = crypto.randomUUID();

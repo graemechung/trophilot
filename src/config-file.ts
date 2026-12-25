@@ -2,7 +2,10 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { parsePolicy, type Policy } from "./presets";
+import { legacyProjection } from "./config-document";
 import { createHash } from "node:crypto";
+
+export const configRoot = () => process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
 
 /** Identifies only the validated setup snapshot, never a disk write precondition. */
 export function policyRevision(policy?: Policy) {
@@ -18,7 +21,7 @@ export function policyRevision(policy?: Policy) {
  */
 export function loadPresetConfig(root?: string): Policy | undefined {
   try {
-    root ??= process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
+    root ??= configRoot();
     const uid = process.getuid?.();
     if (uid === undefined || !isAbsolute(root) || root.split("/").includes("..") ||
         !constants.O_NOFOLLOW) return;
@@ -40,7 +43,8 @@ export function loadPresetConfig(root?: string): Policy | undefined {
       if (readSync(fd, data, 0, data.length, 0) !== stat.size) return;
       const after = fstatSync(fd);
       if (after.size !== stat.size || after.ctimeMs !== stat.ctimeMs) return;
-      return parsePolicy(new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(0, stat.size)));
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(0, stat.size));
+      return parsePolicy(text) ?? legacyProjection(text);
     } finally {
       closeSync(fd);
     }

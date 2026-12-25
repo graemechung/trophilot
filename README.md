@@ -6,18 +6,17 @@ session handoff.
 
 ## Status
 
-Experimental and not production-ready. The default server plugin selects a
+Experimental and not production-ready. The legacy controls select a
 **named Slim preset for future children of one session** from a version 2
-policy or an [opt-in version 3 team policy](#version-3-team-policy). It
-never switches the current session or a running child, starts a
-handoff, compresses context, or changes peer configuration. It does not
-discover, convert or remove any previous plugin's files, controls or state.
+policy or an [opt-in version 3 team policy](#version-3-team-policy).
+The [additional backend controls](#tree-controls-and-configuration) can
+edit configuration, launch sessions, switch models and steer running sessions.
 The [Rune panel](#optional-rune-panel) is optional; server controls work
 without it.
 
 ## Preset policy
 
-Setup reads `$XDG_CONFIG_HOME/trophilot/trophilot.jsonc` (default
+Legacy setup reads `$XDG_CONFIG_HOME/trophilot/trophilot.jsonc` (default
 `~/.config/trophilot/trophilot.jsonc`) once, not from the project or plugin
 options. Use an absolute config root. Both directories and the regular,
 single-link file must be user-owned, not symlinks and not group/world writable.
@@ -207,9 +206,8 @@ in the reply. Only correlated `status` also returns the parsed `policy`
 preset names, role requirements and configured provider/row IDs to trusted
 clients, not to the model-facing tool. Correlation does not authenticate
 callers or deduplicate requests.
-Treat access to write RPCs and command execution as authority to change a
-future-child binding. The host must restrict that access; a session ID is
-not proof of caller identity.
+The host must restrict write RPCs and commands. A session ID, request ID,
+operation UUID or revision is not proof of caller identity.
 
 - `trophilot_control` exposes only status and preview in the invoking session.
   Preview evaluates policy without persisting anything or applying a preset.
@@ -310,6 +308,91 @@ the outcome before retrying. Missing services, unsupported contracts and
 unverifiable replies do not authorize writes. Trust the exact window code
 and target server before granting `server-rpc`: this capability is not a
 per-method sandbox.
+
+## Tree controls and configuration
+
+The same `trophilot.v1` registration also serves the following backend
+methods. These are not extra model tools or additional Rune permissions.
+
+- `capabilities`, `indicator`, `panelSnapshot`, `sessionTree`, `editorRead`,
+  `modelCatalog`, `dryRun`, `history`, `turnEvents`, `backupSnapshot` and
+  `launchOptions` are reads. Dry runs do not save drafts or apply decisions.
+- `rootAuto`, `sessionPolicySet`, `rootApplyOnce`, `presetApply`,
+  `presetSave` (apply now unless `applyNow: false`), `presetDuplicate`,
+  `presetDelete`, `rulesSave`, `orchestratorSave`, `settingsSave`,
+  `backupRestore` and `launchPreset` change settings, files or sessions.
+- `handoffStart`, `quickHandoff`, `operationStatus`, `operationCancel` and
+  `operationReconcile` manage model changes. Quick handoff targets the
+  routed child only. Select other nodes with current server-issued keys.
+
+Stock OpenCode 2.6.6 provides no authenticated RPC caller. Access to the
+local plugin/server-rpc channel grants **configuration, launch, switch and
+steer authority**. Do not expose it to untrusted callers. An embedding host
+can inject `authorizeMutation` to narrow access; refusal or failure denies
+the request. Scope checks walk parents and verify membership, project and
+directory; they do not authenticate the user. Use the returned revisions
+and a UUIDv4 operation ID for writes. Reuse the ID only for the same request.
+Check reconciliation outcomes separately from persistence: a successful
+save need not mean a peer reloaded or a running session migrated.
+
+### Dual-file updates
+
+Version 2 remains readable but requires explicit migration before new
+writes. Saving version 3 backs it up and upgrades to version 4, containing
+`presets`, `team`, `orchestrator` and `settings`. Legacy controls retain
+their setup snapshot; reload after changes to refresh a representable
+legacy policy. JSONC edits preserve unrelated fields and comments outside
+replaced values. Slim role chains contain up to eight ordered models;
+the primary is written to `model` and optional `variant`. Slim's binding
+is for future children only. Unverified reloads (including chains that
+the peer cannot attest) hold migration with `SLIM_RELOAD_UNCONFIRMED`.
+
+Both files must already exist. The Slim path is
+`$XDG_CONFIG_HOME/opencode/oh-my-opencode-slim.json` (default config
+root `~/.config`). A final Slim symlink must resolve inside the approved
+roots (default home), to a user-owned, single-link, non-world-writable
+regular file up to 512 KiB. The writer checks ancestors, rejects duplicate
+and unsafe keys, locks targets in deterministic order and rechecks bytes,
+link and file identity. Owner-only backup files under `trophilot/.backups`
+contain **both full configurations**; protect them like the originals.
+RPC lists metadata only. Restore verifies integrity, target and current
+revisions, and creates another backup.
+
+The writer syncs private same-directory staging files, renames the resolved
+Slim target first when changed (retaining the symlink and mode), then
+Trophilot, syncs directories and reads back. These are two atomic renames,
+not a single atomic transaction. If the second rename fails, compensation
+requires the exact committed Slim revision. On `RECOVERY_REQUIRED`, stop
+writes and independently verify both files and the backup identified by
+`trophilot/.dual-recovery` before manual recovery. Do not blindly remove
+markers or stale locks. Cooperating locks do not exclude unrelated editors,
+hostile same-user changes or filesystem rollback.
+
+### Cooperative step handoff (Option B)
+
+An enabled orchestrator evaluates rules on observed root creation, activity
+and idle. `new-only` requires observed pre-execution creation;
+`idle-and-new` also allows idle switches; `active-handoff` additionally
+arms busy sessions. A locked session holds migration. An earlier unknown
+condition makes a later winner advisory only. Child migration requires a
+verified parent and matching agent/role without conflicting observed
+metadata, never the child's own Slim binding.
+
+This is **not a kernel pause or compare-and-swap**. Events and tool hooks
+track execution, inbox identifiers and in-flight calls without retaining
+prompt text or tool data. Cold or lost inbox evidence, pending input,
+multiple tools and ambiguous execution block active handoff. One tracked
+tool must settle before `experimental.step`. The adapter rechecks the
+boundary, switches with readback, and sends one fixed `steer` continuation
+(optionally asking for a short summary, not invoking a compactor). Only a
+matching observed execution confirms adoption. Idle switches never wake
+the session. Host state can still change between observation and dispatch.
+
+The session fence is shared with the legacy coordinator in one process.
+Plugin storage journals intent and results but provides no distributed
+CAS. Cancel before dispatch only. Reconciliation after restart does not
+resend a switch or continuation. Treat uncertain effects as requiring
+independent inspection, not permission to retry with a fresh ID.
 
 ## Explicit child handoff
 

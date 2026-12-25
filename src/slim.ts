@@ -77,6 +77,16 @@ export const slimPresetStateSchema = z.object({
 
 export type SlimPresetState = z.infer<typeof slimPresetStateSchema>;
 
+/** The current peer can attest a primary but not a fallback chain. */
+export function loadedPreset(state: SlimPresetState, preset: import("./phase6-contract").PresetDefinition) {
+  return state.status === "bound" && state.presetName === preset.slim &&
+    Object.entries(preset.roles).every(([key, { models }]) => {
+      const first = models[0];
+      return models.length === 1 && state.team?.agentModels?.[key] === `${first.providerID}/${first.id}` &&
+        state.team?.agentVariants?.[key] === first.variant;
+    });
+}
+
 /** Upstream RPC inputs are strict objects with non-empty strings. */
 const slimReadInputSchema = z.strictObject({
   sessionID: z.string().min(1),
@@ -615,6 +625,9 @@ async function boundedStep<T>(
 export async function applySlimPresetAndConfirm(
   ctx: SlimRpcContext,
   request: ApplySlimPresetAndConfirmRequest,
+  // Trusted backend only: acquire the policy lane after the pre-read and
+  // keep it across dispatch. A denied guard throws before any write.
+  dispatch?: (signal: AbortSignal, send: () => Promise<ApplySlimPresetResult>) => Promise<ApplySlimPresetResult>,
 ): Promise<ApplySlimPresetAndConfirmResult> {
   const parsed = slimConfirmRequestSchema.safeParse(request);
   if (!parsed.success) {
@@ -661,9 +674,10 @@ export async function applySlimPresetAndConfirm(
   //    of a missing receipt, is settled here, before the read-back: a caller
   //    that cancels during the read-back cannot relabel an apply that
   //    outlived its bound as its own cancellation.
-  const applied = await boundedStep(timeoutMs, signal, (step) =>
-    applySlimPreset(ctx, { sessionID, presetName, signal: step }),
-  );
+  const applied = await boundedStep(timeoutMs, signal, step => {
+    const send = () => applySlimPreset(ctx, { sessionID, presetName, signal: step });
+    return dispatch ? dispatch(step, send) : send();
+  });
   const outcome = applied?.ok
     ? { ok: true as const, state: applied.state }
     : { ok: false as const, failure: stepFailure(applied, signal, timeoutMs), state: applied?.state };
