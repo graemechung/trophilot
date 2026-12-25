@@ -79,11 +79,15 @@ export type SlimPresetState = z.infer<typeof slimPresetStateSchema>;
 
 /** The current peer can attest a primary but not a fallback chain. */
 export function loadedPreset(state: SlimPresetState, preset: import("./phase6-contract").PresetDefinition) {
-  return state.status === "bound" && state.presetName === preset.slim &&
+  const team = state.team;
+  return state.status === "bound" && state.presetName === preset.slim && !!team &&
+    Object.keys(team.agentModels).length === Object.keys(preset.roles).length &&
+    Object.keys(team.agentVariants).every(role => Object.hasOwn(preset.roles, role)) &&
+    Object.keys(team.inheritance).every(role => Object.hasOwn(preset.roles, role)) &&
     Object.entries(preset.roles).every(([key, { models }]) => {
       const first = models[0];
-      return models.length === 1 && state.team?.agentModels?.[key] === `${first.providerID}/${first.id}` &&
-        state.team?.agentVariants?.[key] === first.variant;
+      return models.length === 1 && Object.hasOwn(team.agentModels, key) &&
+        team.agentModels[key] === `${first.providerID}/${first.id}` && team.agentVariants[key] === first.variant;
     });
 }
 
@@ -627,7 +631,7 @@ export async function applySlimPresetAndConfirm(
   request: ApplySlimPresetAndConfirmRequest,
   // Trusted backend only: acquire the policy lane after the pre-read and
   // keep it across dispatch. A denied guard throws before any write.
-  dispatch?: (signal: AbortSignal, send: () => Promise<ApplySlimPresetResult>) => Promise<ApplySlimPresetResult>,
+  dispatch?: (signal: AbortSignal, send: () => Promise<ApplySlimPresetResult>, before: SlimPresetState) => Promise<ApplySlimPresetResult>,
 ): Promise<ApplySlimPresetAndConfirmResult> {
   const parsed = slimConfirmRequestSchema.safeParse(request);
   if (!parsed.success) {
@@ -676,7 +680,7 @@ export async function applySlimPresetAndConfirm(
   //    outlived its bound as its own cancellation.
   const applied = await boundedStep(timeoutMs, signal, step => {
     const send = () => applySlimPreset(ctx, { sessionID, presetName, signal: step });
-    return dispatch ? dispatch(step, send) : send();
+    return dispatch ? dispatch(step, send, before.state) : send();
   });
   const outcome = applied?.ok
     ? { ok: true as const, state: applied.state }

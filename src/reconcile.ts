@@ -10,9 +10,9 @@ import { fingerprint, operationJournal, type JournalRow } from "./operation-jour
 import { capabilities } from "./panel";
 import type { EditorDocument, ModelRef, MutationResult, Phase6RpcMethods, PresetDefinition, Reason,
   Revisions, SessionPolicy, TreeNode, Trigger } from "./phase6-contract";
-import { dryRun, modelHold, requiresQuota } from "./routing";
-import { bounded, sessionTree } from "./session-tree";
-import { applySlimPresetAndConfirm, loadedPreset, readSlimPreset } from "./slim";
+import { childTarget, dryRun, modelHold, requiresQuota } from "./routing";
+import { bounded, reviewedTreeRevision, sessionTree } from "./session-tree";
+import { applySlimPresetAndConfirm, loadedPreset, readSlimPreset, type SlimPresetState } from "./slim";
 import { createHandoff } from "./step-handoff";
 import { readQuotaSnapshot } from "./quota";
 
@@ -104,11 +104,13 @@ export function createReconciler(ctx: Plugin.Context, options: Phase6Options, in
     if (latest.recovery || latest.a.revision !== snapshot.a.revision || latest.b.revision !== snapshot.b.revision)
       fail("REVISION_CONFLICT");
   }
-  async function bind(root: string, preset: PresetDefinition, signal: AbortSignal, routed = root) {
+  async function bind(root: string, preset: PresetDefinition, signal: AbortSignal, routed = root,
+    checkBinding?: (before: SlimPresetState) => void) {
     const receipt = await applySlimPresetAndConfirm(ctx, { sessionID: root, presetName: preset.slim, signal },
-      (step, send) => exclusive(root, "policy", async () => {
+      (step, send, before) => exclusive(root, "policy", async () => {
         await bounded(unlocked(root, routed), step);
         step.throwIfAborted();
+        checkBinding?.(before);
         return bounded(send(), step);
       }));
     if (!receipt.ok) fail("SLIM_UNAVAILABLE");
@@ -181,7 +183,6 @@ export function createReconciler(ctx: Plugin.Context, options: Phase6Options, in
       const tree = sessionID ? await resolve(sessionID, signal) : undefined;
       if (tree && !tree.tree.complete) return fail("TREE_INCOMPLETE");
       const root = tree?.tree.rootSessionID ?? null;
-      revisions.tree = tree?.revision ?? null;
       if (lifecycle && root) return handoff.status(root, id, method);
       const existing = await journal.read(id, digest);
       if (existing) {
@@ -194,11 +195,15 @@ export function createReconciler(ctx: Plugin.Context, options: Phase6Options, in
       if (!("expected" in input)) return fail("INVALID_INPUT");
       const { expected } = input;
       let value = disk(revisions)!;
+      const priorPresets = value.editor.presets;
       if (value.recovery) return fail("RECOVERY_REQUIRED");
       if (value.editor.migrationRequired) return fail("MIGRATION_REQUIRED");
       if (expected.trophilot !== revisions.trophilot || expected.slim !== revisions.slim ||
           expected.generation !== revisions.generation) return fail("REVISION_CONFLICT");
-      if (tree && tree.revision !== expected.tree) return fail("TREE_CHANGED");
+      const observed = root ? await readSlimPreset(ctx, { sessionID: root, signal }) : undefined;
+      const reviewed = observed?.ok ? observed.state : undefined;
+      revisions.tree = tree ? reviewedTreeRevision(tree.revision, reviewed) : null;
+      if (tree && revisions.tree !== expected.tree) return fail("TREE_CHANGED");
       const row: JournalRow = { id, digest, root, session: sessionID ?? null, intent: "policy", result: null };
       const intent = async (intent: JournalRow["intent"]) => {
         signal.throwIfAborted();
@@ -289,8 +294,8 @@ export function createReconciler(ctx: Plugin.Context, options: Phase6Options, in
         if ("model" in input) {
           if (method === "quickHandoff" && selected.root) return fail("SCOPE_MISMATCH");
           available([input.model]);
-          const read = !selected.root && await readSlimPreset(ctx, { sessionID: root, signal });
-          const preset = read && read.ok ? editor.presets.find(p => p.slim === read.state.presetName) : undefined;
+          const preset = !selected.root && reviewed?.status === "bound"
+            ? editor.presets.find(p => p.slim === reviewed.presetName) : undefined;
           signal.throwIfAborted();
           effect("uncertain");
           return switchNode(tree, selected, value, input.model, id, digest, "manual", preset, signal);
@@ -299,11 +304,11 @@ export function createReconciler(ctx: Plugin.Context, options: Phase6Options, in
         if (method === "rootApplyOnce") {
           const evidence = requiresQuota(undefined, undefined, editor) ?
             await readQuotaSnapshot(ctx, { sessionID: root, signal, now, maxAgeMs: editor.settings.maxAgeMs }) : null;
-          const read = await readSlimPreset(ctx, { sessionID: root, signal });
-          if (!read.ok) return fail("SLIM_UNAVAILABLE");
-          tree.tree.nodes[0].binding = { status: read.state.status, presetName: read.state.presetName };
+          if (!reviewed) return fail("SLIM_UNAVAILABLE");
+          tree.tree.nodes[0].binding = { status: reviewed.status, presetName: reviewed.presetName };
+          proveRoles(tree, reviewed.status === "bound" ? editor.presets.find(p => p.slim === reviewed.presetName) : undefined, index);
           const decision = dryRun(editor, tree.tree, {}, now(), undefined, evidence?.ok ? evidence : undefined,
-            false, read.state, catalog?.rows);
+            false, reviewed, catalog?.rows);
           if (!decision.authorized && decision.reason !== "UNCHANGED") return fail(decision.reason ?? "NO_TARGET");
           name = decision.targetPreset;
         }
@@ -314,9 +319,18 @@ export function createReconciler(ctx: Plugin.Context, options: Phase6Options, in
           await unlocked(root, sessionID);
           if ((await verified(sessionID, root, signal)).revision !== tree.revision) fail("TREE_CHANGED");
           await intent("binding");
-          await bind(root, preset, signal, sessionID);
-          proveRoles(tree, preset, index);
-          result.outcomes.push({ nodeKey: tree.tree.rootKey, result: "applied", reason: null, operationID: id });
+          await bind(root, preset, signal, sessionID, before => {
+            // A save may already have reloaded the exact new mapping. It
+            // must never change the reviewed source of launch evidence.
+            const reloaded = method === "presetSave" && reviewed?.status === "bound" &&
+              reviewed.presetName === preset.slim && loadedPreset(before, preset);
+            if (!reloaded && reviewedTreeRevision(tree.revision, before) !== expected.tree) fail("TREE_CHANGED");
+          });
+          const outcome = reviewed && loadedPreset(reviewed, preset) ? "unchanged" : "applied";
+          // Use the same pre-bind policy as preview, including when the
+          // save just added a role to the currently selected preset.
+          proveRoles(tree, reviewed?.status === "bound" ? priorPresets.find(p => p.slim === reviewed.presetName) : undefined, index);
+          result.outcomes.push({ nodeKey: tree.tree.rootKey, result: outcome, reason: null, operationID: id });
           if (editor.settings.historyEnabled) history.append(root, { kind: "preset", trigger: "manual", at: now(),
             nodeKey: tree.tree.rootKey, role: null, operationID: id, ruleID: null, from: null, to: null,
             preset: preset.name, result: "applied", reason: null });
@@ -331,8 +345,8 @@ export function createReconciler(ctx: Plugin.Context, options: Phase6Options, in
           const nodeKey = node.nodeKey;
           try {
             signal.throwIfAborted();
-            if (!node.roleProven || !node.role) throw new ReadFailure("ROLE_UNPROVEN");
-            const model = preset.roles[node.role].models[0];
+            const model = childTarget(node, preset);
+            if (!model) throw new ReadFailure("ROLE_UNPROVEN");
             const op = await switchNode(tree, node, value, model, opID, revision([digest, nodeKey]), "manual", preset, signal);
             const status = op.phase === "adopted" ? "applied" : op.reason === "UNCHANGED" ? "unchanged" :
               op.phase === "uncertain" ? "uncertain" : op.reason ? "blocked" : "pending";

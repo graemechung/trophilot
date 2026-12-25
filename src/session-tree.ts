@@ -3,6 +3,16 @@ import { randomUUID } from "node:crypto";
 import { readSession, type SessionInfo } from "./host";
 import { ReadFailure, revision } from "./catalog";
 import { ID, ModelRef, type Activity, type Tree, type TreeNode } from "./phase6-contract";
+import type { SlimPresetState } from "./slim";
+
+// Only the owning root's binding supplies role proof. Hash the same
+// projection for panel, preview and writes, independent of peer key order.
+export function reviewedTreeRevision(tree: string, binding?: SlimPresetState) {
+  const sorted = (map: Record<string,string>) => Object.keys(map).sort().map(k => [k, map[k]]);
+  const team = binding?.team;
+  return revision([tree, binding?.status ?? "unavailable", binding?.presetName,
+    team && [sorted(team.agentModels), sorted(team.agentVariants), sorted(team.inheritance)]]);
+}
 
 const salt = randomUUID();
 export function nodeKey(id: string, treeRevision?: string) {
@@ -100,7 +110,10 @@ export async function sessionTree(
   }
   if (!seen.has(currentSessionID)) throw new ReadFailure(complete ? "TREE_CHANGED" : "TREE_INCOMPLETE");
   const hash = revision([salt, project, directory, rows, complete]);
-  const key = (id: string) => nodeKey(id, hash);
+  // Model changes invalidate expected.tree but not sibling identity. Rune
+  // must attest non-current children by key across a multi-node switch.
+  const topology = revision([salt, project, directory, rows.map(({id,parent,role}) => [id,parent,role]), complete]);
+  const key = (id: string) => nodeKey(id, topology);
   const nodes = rows.map((s): TreeNode => ({
     nodeKey: key(s.id), parentKey: s.parent ? key(s.parent) : null, current: s.id === currentSessionID,
     root: !s.parent, role: s.role, roleProven: !s.parent && s.role !== null,

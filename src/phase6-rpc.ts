@@ -14,7 +14,7 @@ import type { Policy } from "./presets";
 import { readQuotaSnapshot } from "./quota";
 import { dryRun, requiresQuota } from "./routing";
 import { autoKey } from "./runtime";
-import { bounded, nodeKey, sessionTree } from "./session-tree";
+import { bounded, nodeKey, reviewedTreeRevision, sessionTree } from "./session-tree";
 import { loadedPreset, readSlimPreset } from "./slim";
 
 type Name = keyof Phase6RpcMethods;
@@ -34,7 +34,7 @@ export function createPhase6(ctx: Plugin.Context, policy: Policy | undefined, ac
   const service = createReconciler(ctx, options, activity, history, now, lifetime.signal);
 
   async function read(name: Name, input: Input, revisions: Revisions, signal: AbortSignal) {
-    let disk;
+    let disk: ReturnType<typeof service.disk>;
     try { disk = service.disk(revisions); }
     catch (error) {
       if (["editorRead","backupSnapshot"].includes(name)) throw error;
@@ -61,7 +61,6 @@ export function createPhase6(ctx: Plugin.Context, policy: Policy | undefined, ac
     if (!gates.treeRead.available) throw new ReadFailure(gates.treeRead.reason);
     const resolved = await sessionTree(ctx, input.sessionID, activity.read,
       AbortSignal.any([signal, AbortSignal.timeout(2500)]));
-    revisions.tree = resolved.revision;
     const { tree } = resolved;
     const root = tree.rootSessionID;
     signal.throwIfAborted();
@@ -79,33 +78,59 @@ export function createPhase6(ctx: Plugin.Context, policy: Policy | undefined, ac
     const draft = "draft" in input ? input.draft : undefined;
     const quotaRequired = requiresQuota(policy, draft, disk?.editor);
     const summary = name === "indicator" || name === "panelSnapshot";
-    async function readBinding(id: string) {
+    async function readBinding(node: typeof tree.nodes[number]) {
+      const id = resolved.ids.get(node.nodeKey)!;
       const read = await readSlimPreset(ctx, { sessionID: id, signal }).catch(() => null);
-      const node = tree.nodes.find(n => id === root ? n.root : n.current)!;
       if (!read?.ok) return;
       node.binding = { status: read.state.status, presetName: ID.safeParse(read.state.presetName).data ?? null };
       return read.state;
     }
-    const [stored, snapshot, bindings, catalog] = await Promise.all([
+    async function readBindings() {
+      const all = name === "panelSnapshot" || name === "sessionTree";
+      const nodes = tree.nodes.filter(n => all || n.current || n.root);
+      // Read the actual peer binding for each verified descendant, never
+      // copy its parent's binding. Keep indicator and preview reads narrow.
+      const bindings = [];
+      for (let start = 0; start < nodes.length; start += 8) {
+        signal.throwIfAborted();
+        bindings.push(...await Promise.all(nodes.slice(start,start+8).map(readBinding)));
+      }
+      return bindings;
+    }
+    async function readLocks() {
+      const locked = new Set<string>();
+      if (!disk || name === "editorRead") return locked;
+      for (let start = 0; start < tree.nodes.length; start += 8) {
+        signal.throwIfAborted();
+        await Promise.all(tree.nodes.slice(start,start+8).map(async node => {
+          if (await service.policy(resolved.ids.get(node.nodeKey)!) === "locked") locked.add(node.nodeKey);
+        }));
+      }
+      return locked;
+    }
+    const [stored, snapshot, bindings, catalog, locked] = await Promise.all([
       summary && (policy || disk) ? ctx.storage.get(disk ? `trophilot.v${disk.editor.diskVersion === 2 ? 1 : 3}.auto.${root}` : autoKey(policy!, root)) : undefined,
       (policy || disk) && name !== "sessionTree" && quotaRequired
         ? readQuotaSnapshot(ctx, { sessionID: root, now, signal,
           maxAgeMs: draft?.kind === "settings" ? draft.value.maxAgeMs : disk?.editor.settings.maxAgeMs ?? policy!.maxAgeMs }).catch(() => undefined)
         : undefined,
-      name !== "editorRead" ? Promise.all([...new Set([root, input.sessionID])].map(readBinding)) : undefined,
+      readBindings(),
       (policy || disk) && gates.catalogRead.available && (summary || name === "dryRun")
         ? readCatalog(ctx, signal).catch(() => undefined) : undefined,
+      readLocks(),
     ]);
     signal.throwIfAborted();
+    revisions.tree = reviewedTreeRevision(resolved.revision, bindings[0]);
     const operations = service.handoff.active(root, resolved.ids);
     if (disk) {
       const binding = bindings?.[0];
-      const preset = disk.editor.presets.find(p => p.slim === binding?.presetName);
+      const preset = binding?.status === "bound" ? disk.editor.presets.find(p => p.slim === binding.presetName) : undefined;
       proveRoles(resolved, preset, activity);
       for (const node of tree.nodes) {
         node.pendingOperationID = operations.find(op => op.nodeKey === node.nodeKey)?.operationID ?? null;
         const evidence = activity.evidence(resolved.ids.get(node.nodeKey)!);
-        const block = node.pendingOperationID ? "OPERATION_CONFLICT" :
+        const block = locked.has(tree.rootKey) || locked.has(node.nodeKey) ? "SESSION_LOCKED" :
+          node.pendingOperationID ? "OPERATION_CONFLICT" :
           !node.root && !node.roleProven ? "ROLE_UNPROVEN" :
           !node.root && (!binding || !preset || !loadedPreset(binding, preset)) ? "SLIM_RELOAD_UNCONFIRMED" :
           options.boundary ? null :
@@ -134,24 +159,27 @@ export function createPhase6(ctx: Plugin.Context, policy: Policy | undefined, ac
       if (!editor) throw new ReadFailure("CONFIG_UNAVAILABLE");
       if (name === "editorRead") return editor;
       const preview = input as Phase6RpcMethods["dryRun"]["input"];
-      return dryRun(editor, tree, preview, at, policy, quota, false, bindings?.[0], catalog?.rows);
+      return dryRun(editor, tree, preview, at, policy, quota, false, bindings?.[0], catalog?.rows, locked);
     }
     if (!summary) throw new ReadFailure("HOST_UNSUPPORTED");
     if (stored !== undefined && typeof stored !== "boolean") throw new ReadFailure("CONFIG_INVALID");
     const state = {
       tree, editor, capabilities: gates, quotaRequired, auto: stored ?? editor?.settings.autoDefault ?? false,
-      evaluation: editor ? dryRun(editor, tree, {}, at, policy, quota, false, bindings?.[0], catalog?.rows) : null,
+      evaluation: editor ? dryRun(editor, tree, {}, at, policy, quota, false, bindings?.[0], catalog?.rows, locked) : null,
     };
     const info = indicator(state);
     if (disk) {
-      info.sessionPolicy = await service.policy(input.sessionID);
+      info.sessionPolicy = locked.has(tree.currentKey) ? "locked" : "inherit";
       info.pending = operations.length;
       if (disk.recovery) info.health.syncState = "recovery-required";
       const gate = info.current.handoff;
       const hold = info.current.root ? "SCOPE_MISMATCH" :
-        info.sessionPolicy === "locked" || await service.policy(root) === "locked" ? "SESSION_LOCKED" : !gate.available ? gate.reason :
+        info.sessionPolicy === "locked" || locked.has(tree.rootKey) ? "SESSION_LOCKED" : !gate.available ? gate.reason :
         info.current.activity === "unknown" || info.current.activity === "retry" ? "ACTIVITY_UNKNOWN" : null;
-      info.quickHandoff = { eligible: !hold, target: info.targetModel, reason: hold };
+      const plan = state.evaluation?.plan.find(p => p.nodeKey === tree.currentKey);
+      const target = plan?.eligible ? plan.target : null;
+      info.quickHandoff = { eligible: !hold && !!target, target,
+        reason: hold ?? (target ? null : plan?.reason ?? "NO_TARGET") };
     }
     return name === "indicator" ? info : { ...panelSnapshot(state, page({ limit: 16 }).events), summary: info, activeOperations: operations };
   }
