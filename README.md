@@ -8,7 +8,8 @@ session handoff.
 
 Experimental and not production-ready. The default server plugin selects a
 **named Slim preset for future children of one session** from a version 2
-policy. It never switches the current session or a running child, starts a
+policy or an [opt-in version 3 team policy](#version-3-team-policy). It
+never switches the current session or a running child, starts a
 handoff, compresses context, or changes peer configuration. It does not
 discover, convert or remove any previous plugin's files, controls or state.
 The [Rune panel](#optional-rune-panel) is optional; server controls work
@@ -23,6 +24,8 @@ single-link file must be user-owned, not symlinks and not group/world writable.
 This trusts the host environment, ancestors and same-user processes. The file
 must be UTF-8, at most 64 KiB. Missing, unreadable or invalid policy disables
 all writes; there is no repair, watch or last-good cache.
+
+### Version 2 policy
 
 ```jsonc
 {
@@ -55,8 +58,8 @@ all writes; there is no repair, watch or last-good cache.
 }
 ```
 
-Version 2 is the only accepted policy version. A version 1 file is invalid
-and is not migrated. A policy names the **logical preset** `default` and,
+Version 1 is invalid and is not migrated. Version 2 names the **logical
+preset** `default` and,
 optionally, `gpt-led`. Each defined preset maps to one Slim preset by name
 and declares the exact critical team it must produce.
 
@@ -85,7 +88,7 @@ prototype keys. `rowId` must start with `providerId` followed by `.` and a
 nonempty suffix. `minPercentRemaining` is inclusive (0–100); `maxAgeMs` is
 1–86,400,000 and defaults to five minutes.
 
-### Time windows
+#### Time windows
 
 `timeZone` names an IANA zone such as `Asia/Shanghai` or `UTC`. `start`
 (0–1439) and `end` (0–1440, and not equal to `start`) are local minutes in
@@ -106,6 +109,65 @@ peer's own polling. There is no atomic snapshot across peers. Slim 3.0.9
 independently to confirm a write. A failed or mismatched readback is not
 success; a timed-out write may still have reached the peer. No rollback is
 attempted.
+
+### Version 3 team policy
+
+This is a backend-only alternative, not an upgrade performed at startup.
+The Rune panel and version 2 host verifier do not support it. The panel
+rejects version 3 status as unverified; do not use it to manage this policy.
+No control accepts policy edits or writes the file. Reverting to a reviewed
+version 2 file requires reloading the plugin and does not undo existing Slim
+bindings or clear session Auto overrides.
+
+The [offline example](tests/team.test.ts) uses `version: 3`, `auto: false`,
+`timeZone: "Asia/Shanghai"` and `maxAgeMs: 300000`. Auto is off by default,
+not imported from another plugin or version 2. Only a version 3 session
+override takes precedence. Each of `default`, `opencode-go` and `zhipu` maps to the
+same-named Slim preset and specifies exact primary `{model, variant}` pairs
+for `deep`, `designer` and `fixer`. Fallback models are not proof. The
+session's native model (including Astra) is unchanged.
+
+Up to 16 ordered rules have distinct `id`s, an `enabled` flag, a `when`
+condition and a `then` action (`select` with a preset, or `observe`).
+Conditions have IDs unique within the rule and nest at most four levels
+using `all`, `any` (one to eight children) and `not`. The example uses:
+
+1. `r2`: select `default` if OpenAI `week` **and** `five_hour` each have
+   at least 15 percentage points more remaining than an even spend would leave.
+2. `r1`: select `opencode-go` if Zhipu `five_hour` has at most 20% left.
+3. `midday-no-normal-task`: observe on weekdays from 12:00 to 14:00
+   with no triggering ordinary task.
+4. `peak-alternate`: select `opencode-go` on weekdays from 14:00 to 18:00
+   if the Zhipu five-hour window is confirmed inactive, active but not
+   resetting by 19:00 today, or in an unknown state with 100% remaining.
+
+Ranges exclude the end. A reset through 19:00:59 on the same Shanghai date
+counts as on time; a later date does not. Manual controls and timers carry
+no ordinary task. Prompt and task hooks leave that fact unknown rather than
+reading content. Confirmed inactivity can be supplied only to the pure
+evaluator; the adapter never infers it. A fresh row without a reset can
+establish an unknown window state. Missing or expired rows cannot.
+
+Quota conditions use the exact provider and period in a fresh, validated
+snapshot. Duplicate or excluded providers cannot prove a condition. Use the
+whole eligible row with least remaining percentage, breaking ties by row ID.
+An invalid percentage or a matching candidate losing freshness during
+revalidation invalidates the period, even if another row survives. Pacing additionally
+requires agreement on the window dates and uses the provider start or,
+when absent, the reset minus exactly five hours or seven days.
+
+Disabled rules are skipped. A definite false settles `all`, a definite true
+settles `any`, and `not` preserves unknown. The first true rule wins;
+`observe` stops without writing. Correlated status includes `evidence.team`
+with the winner, unknown rule and node IDs, task state and policy authorization.
+An earlier unknown allows a later recommendation in this proof but **never**
+a write, even after a delay. Only if every enabled rule is false can
+`fallback: {type: "select", preset: "zhipu"}` in the example apply.
+Authorization alone is not eligibility: snapshot failures, session and Slim
+checks still gate writes. Status and apply recheck the rule identity and
+authorization, not just the target name.
+
+### Automatic evaluation
 
 The prompt hook and `task`/`subagent` before-execution hook use the event's
 session ID, never prompt text or task arguments. Enabled sessions are checked
@@ -151,8 +213,10 @@ not proof of caller identity.
 operation; `recent` contains up to ten in-memory outcomes, newest first,
 with timestamps, result, reason and optional preset. No raw quota, prompt,
 credential, host error or session content is recorded. Only the boolean
-override persists, under `trophilot.v1.auto.<sessionID>`. Policy validity
-still gates writes after a reload.
+override persists, under `trophilot.v1.auto.<sessionID>` for version 2 and
+`trophilot.v3.auto.<sessionID>` for version 3. Neither reads or changes the
+other's override. Reverting restores the version 2 setting, which may be on.
+Policy validity still gates writes after a reload.
 
 ### What counts as proof
 

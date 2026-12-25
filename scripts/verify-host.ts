@@ -147,6 +147,7 @@ const EXPECTED_ENTRIES = [
   "package/dist/types/runtime.ts",
   "package/dist/types/scheduling.ts",
   "package/dist/types/slim.ts",
+  "package/dist/types/team.ts",
   "package/dist/types/trusted-file.ts",
 ];
 const EXPECTED_PLUGIN_FILES = EXPECTED_ENTRIES.filter((entry) =>

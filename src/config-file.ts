@@ -1,15 +1,16 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { parsePresetConfig, type PresetConfig } from "./presets";
+import { parsePolicy, type Policy } from "./presets";
 
 /**
  * Setup-time snapshot only. Never search the project, accept plugin options
  * as policy, create directories or repair permissions. The host environment
  * and ancestors of the user config root are trusted; same-user replacement
- * and changes after setup are outside this boundary.
+ * and changes after setup are outside this boundary. A team policy (version
+ * 3) is read by the same gates; nothing else about the read changes.
  */
-export function loadPresetConfig(root?: string): PresetConfig | undefined {
+export function loadPresetConfig(root?: string): Policy | undefined {
   try {
     root ??= process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
     const uid = process.getuid?.();
@@ -33,7 +34,7 @@ export function loadPresetConfig(root?: string): PresetConfig | undefined {
       if (readSync(fd, data, 0, data.length, 0) !== stat.size) return;
       const after = fstatSync(fd);
       if (after.size !== stat.size || after.ctimeMs !== stat.ctimeMs) return;
-      return parsePresetConfig(new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(0, stat.size)));
+      return parsePolicy(new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(0, stat.size)));
     } finally {
       closeSync(fd);
     }

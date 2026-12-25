@@ -3,13 +3,14 @@ import { z } from "zod";
 import {
   controlSessionIDSchema,
   statusEvidenceSchema,
+  teamStatusEvidenceSchema,
   type Control,
   type ControlResult,
   type RuntimeOptions,
   type RuntimeRequestOptions,
 } from "./control-contract";
 import { createPromptLifecycle } from "./host";
-import { configSchema, type PresetConfig } from "./presets";
+import { configSchema, teamConfigSchema, type Policy } from "./presets";
 import { createRuntime } from "./runtime";
 
 type Registration = Awaited<ReturnType<Plugin.Context["session"]["hook"]>>;
@@ -33,10 +34,13 @@ const correlated = output.extend({ sessionID: controlSessionID, requestID });
 const rpcOutput = z.union([output, correlated]);
 // Only a correlated status reply carries policy and evidence. The method
 // input gains no field for either: correlation alone opts in, and evidence is
-// computed by the runtime only on that path.
+// computed by the runtime only on that path. Each policy version pairs with
+// its own evidence schema and never with the other's; "no policy" pairs only
+// with a withheld version 2 report.
 const statusOutput = z.union([
   output,
   correlated.extend({ policy: configSchema.nullable(), evidence: statusEvidenceSchema }),
+  correlated.extend({ policy: teamConfigSchema, evidence: teamStatusEvidenceSchema }),
 ]);
 
 /** Trusted host clients only: RPC supplies a target, not proof of caller identity. */
@@ -74,7 +78,7 @@ const commands = [
 /** Injection is internal: host options and tool inputs cannot supply policy. */
 export async function setupControls(
   ctx: Plugin.Context,
-  load: () => PresetConfig | undefined,
+  load: () => Policy | undefined,
   options?: RuntimeOptions,
 ) {
   // Session-only synthetic hosts must never even attempt a user config read.
@@ -157,12 +161,12 @@ export async function setupControls(
     }
     try {
       // Validate and detach even for direct calls that skip SDK output parsing.
-      // A missing or malformed report withholds the whole status.
-      return {
-        ...reply,
-        policy: policy ? configSchema.parse(policy) : null,
-        evidence: statusEvidenceSchema.parse(evidence),
-      };
+      // A missing or malformed report withholds the whole status. Each policy
+      // version validates as itself, so neither can pass as the other.
+      if (!policy) return { ...reply, policy: null, evidence: statusEvidenceSchema.parse(evidence) };
+      return policy.version === 2
+        ? { ...reply, policy: configSchema.parse(policy), evidence: statusEvidenceSchema.parse(evidence) }
+        : { ...reply, policy: teamConfigSchema.parse(policy), evidence: teamStatusEvidenceSchema.parse(evidence) };
     } catch {
       throw new Error("Trophilot status unavailable");
     }

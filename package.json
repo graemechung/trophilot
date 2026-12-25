@@ -51,7 +51,7 @@
   ],
   "scripts": {
     "typecheck": "bun check && bun check -p gui && bun check -p tests/tsconfig.gui.json",
-    "build": "bun build src/index.ts src/handoff.ts src/host.ts src/slim.ts src/quota.ts src/dcp.ts src/policy.ts src/scheduling.ts src/trusted-file.ts --entry-naming='[name].[ext]' --outdir dist --target bun --format esm --external @opencode/plugin && mkdir -p dist/types/policy dist/types/handoff && cp src/index.ts src/config-file.ts src/control-contract.ts src/controls.ts src/presets.ts src/runtime.ts src/handoff.ts src/host.ts src/slim.ts src/quota.ts src/dcp.ts src/policy.ts src/scheduling.ts src/trusted-file.ts dist/types/ && cp src/policy/time.ts src/policy/provider-map.ts src/policy/quota.ts dist/types/policy/ && cp src/handoff/core.ts src/handoff/journal.ts src/handoff/adapter.ts src/handoff/registration.ts dist/types/handoff/",
+    "build": "bun build src/index.ts src/handoff.ts src/host.ts src/slim.ts src/quota.ts src/dcp.ts src/policy.ts src/scheduling.ts src/trusted-file.ts --entry-naming='[name].[ext]' --outdir dist --target bun --format esm --external @opencode/plugin && mkdir -p dist/types/policy dist/types/handoff && cp src/index.ts src/config-file.ts src/control-contract.ts src/controls.ts src/presets.ts src/runtime.ts src/team.ts src/handoff.ts src/host.ts src/slim.ts src/quota.ts src/dcp.ts src/policy.ts src/scheduling.ts src/trusted-file.ts dist/types/ && cp src/policy/time.ts src/policy/provider-map.ts src/policy/quota.ts dist/types/policy/ && cp src/handoff/core.ts src/handoff/journal.ts src/handoff/adapter.ts src/handoff/registration.ts dist/types/handoff/",
     "verify:pack": "bun run scripts/verify-host.ts --pack-only",
     "verify:host": "bun run scripts/verify-host.ts",
     "test": "bun test"

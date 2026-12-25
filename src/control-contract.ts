@@ -1,6 +1,8 @@
 import type { Plugin } from "@opencode/plugin";
 import { z } from "zod";
 import { sessionIDSchema } from "./host";
+import { TEAM_PRESETS, type TeamPresetName } from "./presets";
+import type { TeamProof } from "./team";
 
 /**
  * The one syntax for a session identifier on the control surface: non-blank
@@ -111,6 +113,24 @@ export interface StatusEvidence {
   apply: ApplyEligibility;
 }
 
+/**
+ * Version 3 evidence. Version 2's wire contract is not widened: a team
+ * report is its own closed shape, with the three team presets, its own
+ * holds and the decision's proof. Neither shape accepts the other.
+ */
+export interface TeamPolicyTarget extends Omit<PolicyTarget, "preset"> {
+  preset: TeamPresetName;
+}
+export type TeamPolicyHold = PolicyHold | "condition unknown" | "earlier unknown" | "observed";
+export interface TeamStatusEvidence extends Omit<StatusEvidence, "target" | "hold"> {
+  target: TeamPolicyTarget | null;
+  hold: TeamPolicyHold | null;
+  /** The decision's proof, or `null` when nothing was evaluated (a withheld report). */
+  team: TeamProof | null;
+}
+/** Status evidence of either policy version. */
+export type RuntimeEvidence = StatusEvidence | TeamStatusEvidence;
+
 // Wire bounds mirror the policy: an identifier is safe to show as text, and a
 // model reference is `provider/model`.
 const identifier = z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
@@ -164,8 +184,43 @@ export const statusEvidenceSchema = z.strictObject({
   ]),
 }) satisfies z.ZodType<StatusEvidence>;
 
+export const teamProofSchema = z.strictObject({
+  rule: z.strictObject({
+    id: identifier,
+    action: z.enum(["select", "observe"]),
+    preset: z.enum(TEAM_PRESETS).nullable(),
+  }).nullable(),
+  unknown: z.array(z.strictObject({
+    ruleId: identifier,
+    nodeIds: z.array(identifier).max(16),
+  })).max(16),
+  authorized: z.boolean(),
+  task: z.enum(["unknown", "normal", "none"]),
+}) satisfies z.ZodType<TeamProof>;
+
+// Built on the version 2 report's own closed parts (session, model, Slim
+// binding, roles, apply). Only the target, the holds and the proof differ.
+export const teamStatusEvidenceSchema = z.strictObject({
+  ...statusEvidenceSchema.shape,
+  target: z.strictObject({
+    preset: z.enum(TEAM_PRESETS),
+    reason: z.enum(["rule matched", "fallback"]),
+    slim: identifier,
+  }).nullable(),
+  hold: z.enum([
+    "quota unavailable",
+    "invalid time",
+    "no matching rule",
+    "invalid configuration",
+    "condition unknown",
+    "earlier unknown",
+    "observed",
+  ]).nullable(),
+  team: teamProofSchema.nullable(),
+}) satisfies z.ZodType<TeamStatusEvidence>;
+
 /** Runtime reply: the public result plus evidence when a caller asked for it. */
-export type RuntimeResult = ControlResult & { evidence?: StatusEvidence };
+export type RuntimeResult = ControlResult & { evidence?: RuntimeEvidence };
 
 export interface RuntimeRequestOptions {
   /**
