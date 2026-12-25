@@ -77,7 +77,14 @@ selection, with explicit session handoff.
   first. Where `scripts/restart-core.ts` and `scripts/verify-host.ts` are
   present, follow their stricter gates; their absence never authorizes live
   execution.
-- Require separate approval for the exact live rollout, restart and rollback.
+- For Trophilot debugging on the approved local OpenCode desktop and service,
+  the user's standing authorization covers necessary restarts and resuming
+  the same session. Do not ask again within that scope. Verify the exact
+  target, reviewed artifact, idle peers and independent recovery before each
+  restart. Verify the session and plugin behavior afterwards. A failed or
+  ambiguous attempt is not permission to retry automatically.
+- Keep rollout and rollback approvals separate. Restart authority does not
+  authorize configuration changes, new trust grants or interrupting others.
   Stop if the target identity, review evidence or recovery guarantees are
   unavailable, another session is active or state is unknown. No activity
   override. Where present, `scripts/restart.ts` is offline preview only.
