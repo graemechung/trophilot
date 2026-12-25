@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { createController } from "../gui/controller";
 import type {
-  Block, Decision, Policy, PolicyHold, Preset, PresetName, RoleEvidence, SessionKind, StatusEvidence, Team, TimeWindow,
+  Block, Decision, V2 as Policy, PolicyHold, Preset, PresetName, RoleEvidence, SessionKind, StatusEvidence, Team, TimeWindow,
 } from "../gui/model";
 
 const requirement = (model: string, variant: string) => ({ model, variant });
@@ -257,7 +257,7 @@ test("reject wrong envelopes, IDs, decisions and history, and unexpected private
   expect(f.view().state.blocked).toEqual({});
 });
 
-test("reject policy other than version 2 as the backend publishes it", async () => {
+test("reject malformed version 2 policy and mismatched versions", async () => {
   const f = fixture();
   const gpt = led.roles.deep;
   const rules = policy.rules[0];
@@ -936,7 +936,8 @@ test("time zones are proven by an Intl that refuses unknown zones; otherwise tim
     const f = fixture();
     f.focus();
     await f.reply({ policy: zoned(zone) });
-    expect(f.view().state.status?.policy?.rules[0].time?.timeZone).toBe(zone);
+    const config = f.view().state.status?.policy;
+    expect(config?.version === 2 && config.rules[0].time?.timeZone).toBe(zone);
     expect(f.view().state.blocked).toEqual({});
   }
   for (const zone of ["Trophilot/None", "Mars/Olympus"]) await refused(fixture(), { policy: zoned(zone) });

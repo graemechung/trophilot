@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type {
   Action, Block, Decision, DecisionReason, Notice, PanelStateModel, Policy, PolicyHold, Preset, Status,
-  StatusEvidence,
+  StatusEvidence, TeamPolicy, TeamProof, V2,
 } from "../gui/model";
 import { panel } from "../gui/view";
 
@@ -75,7 +75,7 @@ const reasons = complete<DecisionReason>()([
   "auto disabled", "quota unavailable", "decision expired", "invalid time", "no matching rule", "child unbound",
   "child bound", "session unavailable", "preset unavailable", "apply unconfirmed", "apply timeout",
   "apply interrupted", "readback mismatch", "timeout", "operation unavailable", "evidence mismatch",
-  "rule matched", "fallback",
+  "rule matched", "fallback", "earlier unknown", "condition unknown", "observed",
 ] as const);
 const failures: DecisionReason[] = [
   "session unavailable", "preset unavailable", "apply unconfirmed", "apply timeout", "apply interrupted",
@@ -87,6 +87,9 @@ const blocks = complete<Block>()([
 ] as const);
 const notices = complete<Notice>()(["unverified", "unconfirmed"] as const);
 const holdWords: Record<PolicyHold, string> = {
+  "earlier unknown": "An earlier rule is unknown. The later recommendation cannot authorize a change.",
+  "condition unknown": "No rule matched and an unknown rule prevents fallback.",
+  observed: "An observe rule matched. Evaluation stops without a change.",
   "quota unavailable": "Quota information is unavailable.",
   "invalid time": "The current time could not be checked against the rules.",
   "no matching rule": "No rule matched and there is no fallback.",
@@ -147,6 +150,126 @@ const withheld = (view: ReturnType<typeof render>) =>
 const auto = (change: Partial<PanelStateModel>) => render(change).lines.find(line => line.startsWith("Auto · "));
 const historyNote = "Newest first. Up to ten are kept, and only while the plugin is loaded.";
 const checked = "Not checked for this reading.";
+
+const source = { provider: "zhipu", period: "five_hour" } as const;
+const go = { model: "opencode-go/muse-ember-1.1", variant: "max" };
+const teamPolicy: TeamPolicy = {
+  version: 3, auto: false, timeZone: "Asia/Shanghai", maxAgeMs: 300000,
+  presets: {
+    default: { slim: "default", roles: { deep: coder, designer: coder, fixer: coder } },
+    "opencode-go": { slim: "opencode-go", roles: { deep: go, designer: go, fixer: go } },
+    zhipu: { slim: "zhipu", roles: { deep, designer: deep, fixer: deep } },
+  },
+  fallback: { type: "select", preset: "zhipu" },
+  rules: [
+    { id: "r2", enabled: true, then: { type: "select", preset: "default" },
+      when: { id: "pace", type: "all", children: [
+        { id: "week", type: "pacing-surplus", source: { provider: "openai", period: "week" }, op: "gte", value: 15 },
+      ] } },
+    { id: "r1", enabled: true, then: { type: "select", preset: "opencode-go" },
+      when: { id: "low", type: "remaining", source, op: "lte", value: 20 } },
+    { id: "midday", enabled: true, then: { type: "observe" },
+      when: { id: "lunch", type: "all", children: [
+        { id: "days", type: "weekday", days: [1, 2] },
+        { id: "time", type: "time-range", start: "12:00", end: "14:00" },
+        { id: "task", type: "normal-task", value: false },
+      ] } },
+    { id: "peak", enabled: false, then: { type: "select", preset: "opencode-go" },
+      when: { id: "windows", type: "any", children: [
+        { id: "inactive", type: "window-state", source, value: "inactive-confirmed" },
+        { id: "late", type: "not", child: { id: "reset", type: "reset-by", source, time: "19:00" } },
+      ] } },
+  ],
+};
+const proof: TeamProof = {
+  rule: { id: "r1", action: "select", preset: "opencode-go" }, authorized: true, task: "none", unknown: [],
+};
+const matches = (expected: typeof go) => ["deep", "designer", "fixer"].map(role => ({
+  role, status: "match" as const, expected, observed: expected,
+}));
+const teamStatus = (change: Partial<StatusEvidence> = {}) => evidence({
+  slim: { status: "bound", presetName: "opencode-go" }, roles: matches(go),
+  target: { preset: "opencode-go", reason: "rule matched", slim: "opencode-go" }, team: proof, ...change,
+}, { policy: teamPolicy });
+
+test("v3 separates this session’s Slim team, policy recommendation and native model on narrow panels", () => {
+  const view = render({ status: teamStatus() }, { mobile: true });
+  expect(view.lines).toContain("Verified: Slim reports opencode-go with every critical role matching.");
+  expect(view.slice("This session’s active Slim binding", "Policy recommendation")).toContain("Bound to Slim preset opencode-go (opencode-go)");
+  expect(view.slice("Policy recommendation", "Critical roles vs opencode-go")).toEqual([
+    "opencode-go", "Winning rule: r1 · select", "Ordinary task: None", "Policy authorization: Yes", "Apply once: Eligible at last check",
+  ]);
+  expect(view.lines).toContain("anthropic/claude-opus-4-6 · thinking");
+  expect(view.lines).toContain("Fallback: zhipu, only when every enabled rule is false.");
+  expect(view.slice("Rules (4)", "Presets (3)").slice(2)).toEqual([
+    "1. r2", "Select default", "pace: All (week: openai · weekly surplus over even spending ≥ 15 percentage points)",
+    "2. r1", "Select opencode-go", "low: zhipu · 5-hour remaining ≤ 20%",
+    "3. midday", "Observe only", "lunch: All (days: Mon, Tue; time: 12:00–14:00; task: No ordinary task)",
+    "4. peak · Disabled", "Select opencode-go",
+    "windows: Any (inactive: zhipu · 5-hour window confirmed inactive; late: Not (reset: zhipu · 5-hour resets by 19:00 today))",
+  ]);
+  for (const name of ["default", "opencode-go", "zhipu"]) expect(view.lines).toContain(`${name} → Slim preset ${name}`);
+  expect(view.json).not.toMatch(/gpt-led|private-|fallback: default/i);
+  expect(view.buttons.map(button => button.size)).toEqual(Array(5).fill("large"));
+  expect(view.calls).toEqual([]);
+  const fallback = render({ status: teamStatus({
+    team: { ...proof, rule: null }, target: { preset: "zhipu", slim: "zhipu", reason: "fallback" },
+    slim: { status: "bound", presetName: "zhipu" }, roles: matches(deep),
+  }), outcome: { result: "unchanged", at: 0, preset: "zhipu", reason: "fallback" } });
+  expect(fallback.lines).toContain("Fallback · all enabled rules were false");
+  expect(fallback.json).not.toContain("the default is used");
+});
+
+test("v3 reports unknown nodes and a non-writable recommendation, observe, or no winner without inferring a team", () => {
+  const unknown = [{ ruleId: "r2", nodeIds: ["pace", "week"] }];
+  for (const [hold, team, winner, recommendation] of [
+    ["earlier unknown", { ...proof, authorized: false, unknown }, "Winning rule: r1 · select", "opencode-go"],
+    ["condition unknown", { ...proof, rule: null, authorized: false, unknown }, "No winning rule", "No recommendation"],
+    ["observed", { ...proof, rule: { id: "midday", action: "observe", preset: null }, authorized: false, unknown },
+      "Winning rule: midday · observe", "No recommendation"],
+  ] as const) {
+    const view = render({ status: teamStatus({
+      hold, team, target: null, roles: null, apply: { eligible: false, reason: "no target" },
+    }), blocked: { apply: "no target" } });
+    expect(view.slice("Policy recommendation", "Critical roles")).toEqual([
+      recommendation, winner, "Ordinary task: None", "Unknown rule: r2 · Nodes: pace, week",
+      "Policy authorization: No", "Apply once: Not eligible · Policy selects no preset right now.",
+    ]);
+    expect(view.lines).toContain(holdWords[hold]);
+    expect(view.lines).toContain("Not verified: no role comparison was reported for this session.");
+    expect(view.json).not.toMatch(/status-success|Apply once would/);
+    view.press("apply");
+    view.press("preview");
+    expect(view.calls).toEqual(["preview"]);
+  }
+  const unavailable = render({ status: teamStatus({
+    hold: "quota unavailable", team: null, roles: null, target: null, apply: { eligible: false, reason: "no target" },
+  }), blocked: { apply: "no target" } });
+  expect(unavailable.lines).toContain("Not verified: no rule or authorization was reported.");
+  expect(unavailable.json).not.toMatch(/Winning rule|Policy authorization: Yes|status-success/);
+});
+
+test("v3 compares observed pairs to the active team separately and never treats authorization as eligibility", () => {
+  const roles = matches(go).map(row => ({ ...row, observed: deep, status: "mismatch" as const }));
+  const slim = { status: "bound", presetName: "zhipu" } as const;
+  const different = render({ status: teamStatus({ slim, roles }) });
+  expect(different.lines.filter(line => line === "Active zhipu: zhipuai-coding-plan/glm-5.4 · max · Matches")).toHaveLength(3);
+  expect(different.lines.filter(line => line === "Differs from opencode-go")).toHaveLength(3);
+  expect(different.json).not.toContain("status-success");
+  const blocked = render({ status: teamStatus({
+    session: "child", slim, roles: [roles[0], { ...roles[1], observed: { ...deep, variant: "low" } },
+      { ...roles[2], observed: { model: null, variant: null }, status: "missing" }],
+    apply: { eligible: false, reason: "evidence mismatch" },
+  }), blocked: { apply: "evidence mismatch" } });
+  expect(blocked.lines).toContain("Active zhipu: zhipuai-coding-plan/glm-5.4 · max · Differs");
+  expect(blocked.lines).toContain("Active zhipu: zhipuai-coding-plan/glm-5.4 · max · Not verified");
+  expect(blocked.lines).toContain("Policy authorization: Yes");
+  expect(blocked.lines).toContain("Apply once: Not eligible · The preset is bound, but not every critical role matches exactly.");
+  expect(withheld(blocked)).toEqual(["apply"]);
+  const stale = render({ status: teamStatus({ apply: { eligible: false, reason: "stale" } }), blocked: { apply: "stale" } });
+  expect(stale.json).not.toMatch(/status-success|Verified:|set and verified now/);
+  expect(stale.lines).toContain("Auto · Unconfirmed");
+});
 
 test("the panel is scoped to future children, labelled for assistive technology, and never shows host identifiers", () => {
   const view = render();
@@ -662,7 +785,7 @@ test("the read-only policy shows the Zhipu-led default as the fallback and gpt-l
   expect(solo.lines).toContain("Apply once checks the policy again first. default is set and verified now, so it would switch only if the policy selects something else at that moment.");
 
   // Narrow and long: every rule survives, in order, inside a scrolling panel.
-  const rules = Array.from({ length: 64 }, (_, index): Policy["rules"][number] => ({
+  const rules = Array.from({ length: 64 }, (_, index): V2["rules"][number] => ({
     preset: "gpt-led", time: { timeZone: "UTC", start: index * 15, end: index * 15 + 15 },
   }));
   const mobile = render({ status: { ...status, policy: { ...policy, rules } } }, { mobile: true });

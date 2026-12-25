@@ -7,8 +7,8 @@ import type { Plugin } from "@opencode/plugin";
 import { join } from "node:path";
 import pkg from "../package.json";
 import { setupControls, trophilotRpc } from "../src/controls";
-import { DEFAULT_QUOTA_MAX_AGE_MS } from "../src/quota";
-import { parsePresetConfig } from "../src/presets";
+import { DEFAULT_QUOTA_MAX_AGE_MS, QUOTA_RPC_ID } from "../src/quota";
+import { parsePolicy, parsePresetConfig } from "../src/presets";
 import { slimSessionPresetRpcID } from "../src/slim";
 
 const folder = join(import.meta.dir, "..", "gui");
@@ -176,7 +176,12 @@ const gpt: Team = {
   coordinator: { model: "openai/gpt-5.2", variant: "high" },
 };
 /** The team the synthetic Slim peer binds for each mapped name. */
-const catalog: Record<string, Team> = { base: glm, fast: gpt, "custom-default": glm };
+const catalog: Record<string, Team> = {
+  base: glm, fast: gpt, "custom-default": glm,
+  default: { deep: gpt.deep, designer: gpt.deep, fixer: glm.deep },
+  "opencode-go": { deep: { model: "opencode-go/muse", variant: "max" }, designer: glm.deep, fixer: gpt.deep },
+  zhipu: { deep: glm.deep, designer: glm.deep, fixer: glm.deep },
+};
 /** The session's own model. No control here may change it. */
 const native = { providerID: "zhipuai-coding-plan", id: "glm-5.4", variant: "max" };
 const SESSION = "ses_panel";
@@ -296,7 +301,7 @@ async function harness(scenario: Scenario = {}) {
     }),
   } as unknown as Plugin.Context;
   const text = typeof scenario.config === "string" ? scenario.config : JSON.stringify(scenario.config ?? v2());
-  const dispose = await setupControls(ctx, () => parsePresetConfig(text), {
+  const dispose = await setupControls(ctx, () => parsePolicy(text), {
     now: () => clock.now, schedule: () => () => {},
   });
 
@@ -377,6 +382,123 @@ async function withHarness(scenario: Scenario | undefined, run: (h: Awaited<Retu
 const unverified = Object.fromEntries(gestures.map(action => [action, "unverified"]));
 const unconfirmed = Object.fromEntries(gestures.map(action => [action, "unconfirmed"]));
 const invalid = Object.fromEntries(gestures.map(action => [action, "invalid configuration"]));
+
+const evening = {
+  id: "evening", enabled: true, when: { id: "time", type: "time-range", start: "18:00", end: "24:00" },
+  then: { type: "select", preset: "opencode-go" },
+};
+function v3(rules: unknown[] = [evening]) {
+  return {
+    version: 3, timeZone: "Asia/Shanghai", rules, fallback: { type: "select", preset: "zhipu" },
+    presets: Object.fromEntries(["default", "opencode-go", "zhipu"].map(slim => [slim, { slim, roles: catalog[slim] }])),
+  };
+}
+
+test("team wire: prove the child's own binding, preview, re-evaluate on Apply and read back v3 Auto", async () => {
+  await withHarness({ config: v3(), session: { parentID: "parent" },
+    binding: { preset: "default", team: catalog.default } }, async h => {
+    const first = await h.act("refresh");
+    expect(first.status.evidence.team).toEqual({
+      rule: { id: "evening", action: "select", preset: "opencode-go" }, unknown: [], authorized: true, task: "none",
+    });
+    expect(first.blocked).toEqual({});
+    expect((await h.act("preview")).outcome).toMatchObject({ result: "selected", preset: "opencode-go" });
+    expect(h.applied).toEqual([]);
+    h.clock.now += 5 * 3600_000; // 01:00 Shanghai: not the preview's target
+    const result = await h.act("apply");
+    expect(result.outcome).toMatchObject({ result: "applied", reason: "fallback", preset: "zhipu" });
+    expect(result.status.evidence.team).toEqual({ rule: null, unknown: [], authorized: true, task: "none" });
+    expect(result.status.evidence.roles.map((r: any) => [r.role, r.status]))
+      .toEqual([["deep", "match"], ["designer", "match"], ["fixer", "match"]]);
+    expect((await h.act("apply")).outcome.result).toBe("unchanged");
+    for (const enabled of [true, false]) {
+      const state = await h.act(enabled ? "on" : "off");
+      expect(state.notice).toBeUndefined();
+      expect(state.status.enabled).toBe(enabled);
+      expect([...h.storage]).toEqual([[`trophilot.v3.auto.${SESSION}`, enabled]]);
+    }
+    expect(h.applied).toEqual([{ sessionID: SESSION, presetName: "zhipu" }]);
+    expect(h.switched).toEqual([]);
+    expect(h.inputs.map(i => Object.keys(i).sort().join())).toEqual(h.calls.map(m =>
+      m === "auto" ? "enabled,requestID,sessionID" : "requestID,sessionID"));
+    h.invariants();
+  });
+});
+
+test("team wire: a missing quota peer leaves a bounded gap, never a writable recommendation", async () => {
+  const gap = { id: "low", enabled: true, when: { id: "quota", type: "remaining", op: "lt", value: 20,
+    source: { provider: "zhipu", period: "five_hour" } }, then: { type: "select", preset: "default" } };
+  for (const [hold, rules] of [
+    ["condition unknown", [gap]], ["earlier unknown", [gap, evening]],
+    ["observed", [gap, { ...evening, then: { type: "observe" } }]],
+  ] as const) {
+    await withHarness({ config: v3([...rules]) }, async h => {
+      const first = await h.act("refresh");
+      expect(first.status.evidence).toMatchObject({ target: null, hold, team: {
+        authorized: false, unknown: [{ ruleId: "low", nodeIds: ["quota"] }],
+      } });
+      expect(first.blocked).toEqual({ apply: "no target" });
+      await h.act("apply");
+      const preview = await h.act("preview");
+      expect(preview.outcome).toMatchObject({ result: "hold", reason: hold });
+      expect(preview.notice).toBeUndefined();
+      expect(h.calls).toEqual(["status", "preview"]);
+      expect(new Set(h.peerIds)).toEqual(new Set([QUOTA_RPC_ID, slimSessionPresetRpcID]));
+      expect(h.applied).toEqual([]);
+    });
+  }
+});
+
+test("team wire: stale status withholds all writes; pending settings withhold every action but Refresh", async () => {
+  for (const pending of [false, true]) {
+    await withHarness({ config: v3(), tamper(method, envelope) {
+      if (method !== "status") return;
+      const { evidence, decision } = envelope.json.output;
+      evidence.apply = { eligible: false, reason: "stale" };
+      if (pending) {
+        decision.reason = "setting pending";
+        Object.assign(evidence, { target: null, team: null, slim: { status: "unavailable" } });
+      }
+    } }, async h => {
+      const state = await h.act("refresh");
+      expect(state.blocked).toEqual(pending ? Object.fromEntries(gestures.map(a => [a, "setting pending"]))
+        : { apply: "stale", on: "stale", off: "stale" });
+      for (const action of ["apply", "on", "off"]) await h.act(action);
+      expect(h.calls).toEqual(["status"]);
+      expect(h.storage.size).toBe(0);
+      expect(h.applied).toEqual([]);
+    });
+  }
+});
+
+test("team wire: mixed action history or a changed readback never confirms a write", async () => {
+  for (const fault of ["history", "session", "request", "policy", "proof", "stale", "receipt", "reason"]) {
+    let writing = false;
+    await withHarness({ config: v3(), tamper(method, envelope) {
+      const out = envelope.json.output;
+      if (method === "applyOnce" || method === "auto") {
+        writing = true;
+        if (fault === "history") out.recent.push({ at: 1, result: "applied", preset: "gpt-led", reason: "rule matched" });
+        if (fault === "reason") out.decision.reason = out.recent[0].reason = "fallback";
+      } else if (writing && method === "status") {
+        if (fault === "session") out.sessionID = "other";
+        if (fault === "request") out.requestID = "other";
+        if (fault === "policy") out.policy.maxAgeMs++;
+        if (fault === "proof") out.evidence.team.authorized = false;
+        if (fault === "stale") out.evidence.apply = { eligible: false, reason: "stale" };
+        if (fault === "receipt") out.recent = [];
+      }
+    } }, async h => {
+      await h.act("refresh");
+      const state = await h.act(["stale", "receipt", "session"].includes(fault) ? "on" : "apply");
+      expect([fault, state.notice, state.outcome]).toEqual([fault, "unconfirmed", undefined]);
+      expect(state.blocked).toEqual(unconfirmed);
+      const count = h.calls.length;
+      for (const action of gestures) await h.act(action);
+      expect(h.calls.length).toBe(count);
+    });
+  }
+});
 
 test("real wire: one verified status unlocks preview, apply once and auto for the routed session", async () => {
   await withHarness(undefined, async h => {

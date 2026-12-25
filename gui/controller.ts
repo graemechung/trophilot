@@ -48,8 +48,8 @@ let sequence = 0;
  * Every gesture that is not offered, with the reason it is withheld. Reasons
  * come only from verified status: nothing is offered before a status is
  * verified, while a write is unconfirmed, while the policy is invalid, the
- * setting is changing or the session does not classify. Apply alone is
- * withheld by what the evidence shows about this session's binding.
+ * setting is changing or the session does not classify. A stale team
+ * reading cannot authorize any write, including an Auto change.
  */
 function reasons(status: Status | undefined, fence?: Notice | "no session"): Partial<Record<Action, Block>> {
   const blocked: Partial<Record<Action, Block>> = {};
@@ -64,7 +64,10 @@ function reasons(status: Status | undefined, fence?: Notice | "no session"): Par
     for (const action of gestures) blocked[action] = common;
   } else if (status) {
     const { apply } = status.evidence;
-    if (apply.eligible === false) blocked.apply = apply.reason === "invalid" ? "invalid configuration" : apply.reason;
+    if (apply.eligible === false) {
+      blocked.apply = apply.reason === "invalid" ? "invalid configuration" : apply.reason;
+      if (status.policy?.version === 3 && apply.reason === "stale") blocked.on = blocked.off = "stale";
+    }
   }
   return blocked;
 }
@@ -80,13 +83,15 @@ function contradictsPreview(status: Status | undefined, d: Decision, enabled: bo
   const { evidence: ev, policy } = status;
   const block = ev.apply.eligible === false ? ev.apply.reason : undefined;
   const boundName = ev.slim.status === "bound" ? ev.slim.presetName : undefined;
-  const maps = boundName != null
-    && (boundName === policy.presets.default.slim || boundName === policy.presets["gpt-led"]?.slim);
+  const maps = boundName != null && Object.values(policy.presets).some(group => group.slim === boundName);
   if (d.result === "hold") {
     switch (d.reason) {
       case "child unbound": return !(ev.session === "child" && ev.slim.status === "unbound");
       case "child bound": return !(ev.session === "child" && ev.slim.status === "bound" && !maps);
       case "quota unavailable":
+      case "condition unknown":
+      case "earlier unknown":
+      case "observed":
       case "invalid time":
       case "no matching rule":
         return !(ev.target === null && ev.hold === d.reason && block === "no target");
@@ -103,6 +108,16 @@ function contradictsPreview(status: Status | undefined, d: Decision, enabled: bo
   if (block === "unbound child" || block === "child bound" || block === "evidence mismatch" || block === "invalid") return true;
   const proven = boundName === ev.target.slim && !!ev.roles?.length && ev.roles.every(r => r.status === "match");
   return proven ? d.result !== "unchanged" : d.result !== "selected";
+}
+
+// Validated JSON only. Object field order is not part of the policy;
+// array order (notably rule priority) is.
+function equal(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+  const fields = Object.entries(a);
+  return fields.length === Object.keys(b).length && fields.every(([k, v]) =>
+    Object.prototype.hasOwnProperty.call(b, k) && equal(v, (b as Record<string, unknown>)[k]));
 }
 
 const noSession = (): PanelStateModel => ({ available: false, blocked: reasons(undefined, "no session") });
@@ -172,7 +187,13 @@ export function createController(ctx: WindowContext, invalidate: () => void) {
         if (!detailed(result)) throw Error();
         status = result;
       } else {
+        const policy = before.status?.policy;
+        if (!policy || result.recent.some(item => !consistent(item, policy))) throw Error();
         failure = d.result === "hold" || d.result === "failed" ? d : undefined;
+        if (failure && !consistent(d, policy)) {
+          failure = undefined;
+          throw Error();
+        }
         status = write ? undefined : before.status;
         if (write) {
           // A write is confirmed only by a fresh status that agrees with the reply.
@@ -182,13 +203,17 @@ export function createController(ctx: WindowContext, invalidate: () => void) {
           // A pending or stale fresh status raced a concurrent write and may
           // still show the obsolete setting; it confirms nothing, for any write.
           const stale = fresh.evidence.apply.eligible === false && fresh.evidence.apply.reason === "stale";
-          if (!fresh.policy || fresh.decision.reason === "setting pending" || stale || failure) throw Error();
+          if (!fresh.policy || !equal(policy, fresh.policy) || fresh.evidence.session !== before.status?.evidence.session
+            || fresh.decision.reason === "setting pending" || stale || failure || fresh.enabled !== result.enabled) throw Error();
+          // Team writes are remembered first in the immediate reply and
+          // must still be current in the independent same-session readback.
+          if (policy.version === 3 && (!equal(result.recent[0], d) || !equal(fresh.recent[0], d))) throw Error();
           if (action === "apply") {
-            if ((d.result !== "applied" && d.result !== "unchanged") || !d.preset || !consistent(d, fresh.policy)
-              || !proves(fresh, d.preset)) throw Error();
-            if (!fresh.recent.some(r => r.at === d.at && r.result === d.result && r.reason === d.reason
-              && r.preset === d.preset)) throw Error();
-          } else if (fresh.enabled !== result.enabled) throw Error();
+            if (result.enabled !== before.status?.enabled || (d.result !== "applied" && d.result !== "unchanged")
+              || !d.preset || !consistent(d, fresh.policy)
+              || fresh.evidence.target?.reason !== d.reason || !proves(fresh, d.preset)
+              || !equal(fresh.recent[0], d)) throw Error();
+          }
         } else if (!consistent(d, status?.policy ?? null)) throw Error();
         else if (contradictsPreview(before.status, d, result.enabled)) {
           // Preserve the outcome, drop the contradicted status in the catch

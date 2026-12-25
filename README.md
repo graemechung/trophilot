@@ -112,9 +112,9 @@ attempted.
 
 ### Version 3 team policy
 
-This is a backend-only alternative, not an upgrade performed at startup.
-The Rune panel and version 2 host verifier do not support it. The panel
-rejects version 3 status as unverified; do not use it to manage this policy.
+This is an opt-in alternative, not an upgrade performed at startup.
+The Rune panel supports both versions; the version 2 host verifier does not
+verify a version 3 deployment.
 No control accepts policy edits or writes the file. Reverting to a reviewed
 version 2 file requires reloading the plugin and does not undo existing Slim
 bindings or clear session Auto overrides.
@@ -274,17 +274,24 @@ calls only the existing `trophilot.v1` methods `status`, `preview`,
 `applyOnce` and `auto`, each with a fresh `requestID`, for the routed session
 only. It stores nothing of its own and reaches no handoff, storage or peer
 API. Every reply passes the shipped validator before any of it is shown: an
-exact field set, matching session and request IDs, a version 2 policy
-re-proved by the window (rule zones included, with the window's own `Intl`),
-and evidence that agrees with the policy. Anything else leaves the panel
-**unverified**.
+exact field set, matching session and request IDs, a version 2 or 3 policy
+on status, and evidence and decisions consistent with that policy. Version 2
+rule zones are checked with the window's own `Intl`. Version 3 status must
+carry `evidence.team` (null only when no proof was produced). The panel
+checks the rule, ordered unknowns, manual task state, authorization and
+target or hold together. It does not read quota or run the server clock.
+A recommendation after an unknown rule is not an Apply target.
 
 The panel checks the active session, directory and server against the
 window route. Navigation and closing discard panel state, not dispatched
 writes. It offers exactly the gestures a verified status permits: apply is
 withheld whenever evidence says it is not eligible, and nothing but refresh
-is offered until a status is verified. If a write could not be confirmed
-against a fresh status, the panel says **unconfirmed**; refresh and check
+is offered until a status is verified. A stale version 3 reading also
+withholds both Auto settings. A team write requires a matching latest
+decision in the reply and fresh status under the same policy. Apply also
+requires the fresh target, binding and all three critical roles to agree;
+the server can choose differently from the earlier preview. If a write
+could not be confirmed, the panel says **unconfirmed**; refresh and check
 the outcome before retrying. Missing services, unsupported contracts and
 unverifiable replies do not authorize writes. Trust the exact window code
 and target server before granting `server-rpc`: this capability is not a
@@ -391,7 +398,8 @@ runs the packed server plugin against a synthetic host and Slim peer with a
 version 2 policy. It never starts or reaches a real host.
 `bun test tests/rune.test.ts` drives the shipped window, controller and
 validator over a copied JSON wire to the registered server handlers, with a
-synthetic Slim peer: the version 2 happy path, the default's pinned GLM
+synthetic Slim peer: both policy versions, team holds and changed readbacks,
+the version 2 default's pinned GLM
 team bound to an arbitrary Slim name, zero writes for unbound, unmapped or
 incompletely proved children and for invalid policies, decisions that move
 before or during an apply, replies altered in transit, and time rules read

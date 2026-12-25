@@ -2,7 +2,8 @@
 export type Action = "refresh" | "preview" | "on" | "off" | "apply";
 
 /** The only logical presets a decision may name. */
-export type PresetName = "default" | "gpt-led";
+export type TeamPresetName = "default" | "opencode-go" | "zhipu";
+export type PresetName = TeamPresetName | "gpt-led";
 
 export interface RoleRequirement {
   model: string;
@@ -35,13 +36,13 @@ export interface QuotaCondition {
 }
 
 export interface Rule {
-  preset: PresetName;
+  preset: "default" | "gpt-led";
   time?: TimeWindow;
   quota?: QuotaCondition;
 }
 
 /** Policy version 2 as the backend publishes it. `gpt-led` is only ever selected by a rule. */
-export interface Policy {
+export interface V2 {
   version: 2;
   auto: boolean;
   presets: { default: Preset; "gpt-led"?: Preset };
@@ -50,7 +51,51 @@ export interface Policy {
   fallback: "default";
 }
 
+export interface TeamSource {
+  provider: "openai" | "zhipu";
+  period: "five_hour" | "week";
+}
+
+export type TeamCondition =
+  | { id: string; type: "remaining" | "pacing-surplus"; source: TeamSource; op: "lt" | "lte" | "gt" | "gte"; value: number }
+  | { id: string; type: "weekday"; days: readonly number[] }
+  | { id: string; type: "time-range"; start: string; end: string }
+  | { id: string; type: "normal-task"; value: boolean }
+  | { id: string; type: "window-state"; source: TeamSource; value: "active" | "inactive-confirmed" | "unknown" }
+  | { id: string; type: "reset-by"; source: TeamSource; time: string }
+  | { id: string; type: "all" | "any"; children: readonly TeamCondition[] }
+  | { id: string; type: "not"; child: TeamCondition };
+
+export interface TeamRule {
+  id: string;
+  enabled: boolean;
+  when: TeamCondition;
+  then: { type: "select"; preset: TeamPresetName } | { type: "observe" };
+}
+
+export interface TeamPolicy {
+  version: 3;
+  auto: boolean;
+  timeZone: "Asia/Shanghai";
+  presets: Record<TeamPresetName, { slim: string; roles: Record<"deep" | "designer" | "fixer", RoleRequirement> }>;
+  maxAgeMs: number;
+  rules: TeamRule[];
+  fallback: { type: "select"; preset: TeamPresetName };
+}
+
+export type Policy = V2 | TeamPolicy;
+
+export interface TeamProof {
+  rule: { id: string; action: "select" | "observe"; preset: TeamPresetName | null } | null;
+  unknown: readonly { ruleId: string; nodeIds: readonly string[] }[];
+  authorized: boolean;
+  task: "unknown" | "normal" | "none";
+}
+
+type TeamHold = "condition unknown" | "earlier unknown" | "observed";
+
 export type HoldReason =
+  | TeamHold
   | "cancelled" | "invalid configuration" | "invalid timeout" | "invalid session" | "invalid control"
   | "invalid setting" | "session limit" | "disable queued" | "setting busy" | "evaluation busy"
   | "setting pending" | "auto enabled" | "auto disabled" | "quota unavailable" | "decision expired"
@@ -108,7 +153,7 @@ export interface PolicyTarget {
 }
 
 /** Why policy selects no preset. */
-export type PolicyHold = "quota unavailable" | "invalid time" | "no matching rule" | "invalid configuration";
+export type PolicyHold = TeamHold | "quota unavailable" | "invalid time" | "no matching rule" | "invalid configuration";
 
 export type ApplyBlock =
   /** Configuration, identity or classification is invalid. */
@@ -134,6 +179,8 @@ export type ApplyEligibility = { eligible: true } | { eligible: false; reason: A
  * implies another.
  */
 export interface StatusEvidence {
+  /** Required only in version 3; null when no proof was produced. */
+  team?: TeamProof | null;
   session: SessionKind | null;
   model: NativeModel | null;
   slim: SlimBinding;

@@ -1,6 +1,7 @@
 import type {
   Action, Block, Decision, DecisionReason, NativeModel, Notice, PanelStateModel, Policy, PolicyHold, Preset,
-  PresetName, RoleEvidence, RoleRequirement, SessionKind, StatusEvidence, TimeWindow,
+  PresetName, RoleEvidence, RoleRequirement, SessionKind, StatusEvidence, TeamCondition, TeamPolicy,
+  TeamPresetName, TimeWindow,
 } from "./model.ts";
 
 // A pure function of controller state. The panel decides nothing: a gesture is
@@ -8,7 +9,9 @@ import type {
 // written out in plain words from the closed enums the validator accepts.
 
 const gestures: Action[] = ["preview", "on", "off", "apply"];
-const presets: PresetName[] = ["default", "gpt-led"];
+const presets = ["default", "gpt-led"] as const;
+const teams: TeamPresetName[] = ["default", "opencode-go", "zhipu"];
+const teamRoles = ["deep", "designer", "fixer"] as const;
 
 /** Shared text styles, frozen so the host decodes each one once. */
 const HEADING = Object.freeze({ role: "heading", weight: "semibold", color: "text-strong", size: 15 } as const);
@@ -53,6 +56,9 @@ const blockText: Record<Block, string> = {
 };
 
 const holdText: Record<PolicyHold, string> = {
+  "earlier unknown": "An earlier rule is unknown. The later recommendation cannot authorize a change.",
+  "condition unknown": "No rule matched and an unknown rule prevents fallback.",
+  observed: "An observe rule matched. Evaluation stops without a change.",
   "quota unavailable": "Quota information is unavailable.",
   "invalid time": "The current time could not be checked against the rules.",
   "no matching rule": "No rule matched and there is no fallback.",
@@ -61,6 +67,7 @@ const holdText: Record<PolicyHold, string> = {
 
 /** Every reason a decision can carry. */
 const reasonText: Record<DecisionReason, string> = {
+  ...holdText,
   cancelled: "Cancelled. A change may already have been sent and may still take effect. Refresh before trying again.",
   "invalid configuration": "The policy configuration is invalid.",
   "invalid timeout": "The time limit for the request was not valid.",
@@ -170,6 +177,7 @@ function withheldText(block: Block, evidence: StatusEvidence | null): string {
 
 /** The logical preset the policy maps to a Slim name, if any. */
 function ownerOf(policy: Policy, slim: string): PresetName | undefined {
+  if (policy.version === 3) return teams.find(name => policy.presets[name].slim === slim);
   return presets.find(name => policy.presets[name]?.slim === slim);
 }
 
@@ -228,6 +236,15 @@ function provesReading(e: StatusEvidence, policy: Policy | null): boolean {
   if (!policy || e.session === "invalid" || !e.target) return false;
   if (e.slim.status !== "bound" || e.slim.presetName !== e.target.slim) return false;
   const roles = e.roles ?? [];
+  if (policy.version === 3) {
+    const active = teams.find(name => name === e.target?.preset);
+    return !!active && !!e.team?.authorized && roles.length === teamRoles.length &&
+      teamRoles.every(name => {
+        const row = roles.find(role => role.role === name);
+        const need = policy.presets[active].roles[name];
+        return row?.status === "match" && row.observed.model === need.model && row.observed.variant === need.variant;
+      });
+  }
   return roles.length > 0 && roles.every(role => role.status === "match");
 }
 
@@ -255,6 +272,10 @@ function contradicts(outcome: Decision | undefined, e: StatusEvidence, policy: P
         || (e.slim.presetName !== null && policy !== null && ownerOf(policy, e.slim.presetName) !== undefined);
     case "invalid session":
       return e.session === "root" || e.session === "child";
+    case "earlier unknown":
+    case "condition unknown":
+    case "observed":
+      return e.hold !== outcome.reason;
     case "no matching rule":
     case "quota unavailable":
     case "invalid time":
@@ -299,6 +320,9 @@ function reading(
   }
   const child = e.session === "child";
   const target = e.target;
+  if (policy.version === 3 && !target) {
+    return done("neutral", e.hold ? holdText[e.hold] : "No recommendation was reported.");
+  }
   if (!target) {
     const held = e.hold ? holdText[e.hold] : "Nothing was checked.";
     return done("warning", child && e.slim.status === "unbound"
@@ -330,6 +354,9 @@ function reading(
   }
   if (off) {
     return done("danger", `Not verified: bound to ${target.preset}, but ${off} of ${roles.length} critical role${roles.length === 1 ? "" : "s"} ${off === 1 ? "does" : "do"} not match exactly.`);
+  }
+  if (policy.version === 3 && !provesReading(e, policy)) {
+    return done("warning", "Not verified: the reading does not prove the full team.");
   }
   // Past tense for what was read; the present tense only for a settled reading.
   const report = `Slim ${cause ? "reported" : "reports"} ${target.preset} with every critical role matching.`;
@@ -383,27 +410,58 @@ function bindingLines(ui: UiLibrary, e: StatusEvidence, policy: Policy | null): 
   return [bound, ui.text(`Differs from what policy selects (${target.preset}).`, PART)];
 }
 
-function roleLines(ui: UiLibrary, e: StatusEvidence, settled: boolean): UiNode[] {
+function roleLines(ui: UiLibrary, e: StatusEvidence, settled: boolean, policy?: TeamPolicy): UiNode[] {
   if (!e.roles) {
+    if (policy) return [ui.text("Not verified: no role comparison was reported for this session.", NOTE)];
     return [ui.text(e.target
       ? "Not checked: Slim reports roles only while a named preset is bound."
       : "Not checked: policy selects no preset right now.", VALUE)];
   }
+  // Slim compares the bound roles with the target, not necessarily the active
+  // preset. Only the observed pair can establish a different team's roles.
+  const active = policy && teams.find(name => e.slim.status === "bound" && e.slim.presetName === name);
   return e.roles.map((role, index) => {
     const seen = role.observed;
     const observed = seen.model === null && seen.variant === null
       ? "nothing reported by Slim"
       : `${seen.model ?? "model not reported"} · ${seen.variant ?? "variant not reported"}`;
-    const tone = role.status === "match" && !settled ? "warning" : roleTone[role.status];
+    const tone = role.status === "match" && !settled ? policy ? "neutral" : "warning" : roleTone[role.status];
+    const name = teamRoles.find(name => name === role.role);
+    const need = policy && active && name && active !== e.target?.preset
+      ? policy.presets[active].roles[name] : undefined;
+    const comparison = !need || !seen.model || !seen.variant ? "Not verified"
+      : seen.model === need.model && seen.variant === need.variant ? "Matches" : "Differs";
     return ui.col({ key: `role-${index}`, gap: 3, pt: index ? 8 : 0 }, [
       ui.row({ gap: 8, wrap: true, align: "center" }, [
         ui.text(role.role, NAME),
-        ui.text(roleText[role.status], { weight: "medium", wrap: true, color: ink[tone] }),
+        ui.text(policy && role.status !== "missing" ? `${roleText[role.status]} ${role.status === "mismatch" ? "from " : ""}${e.target?.preset}`
+          : roleText[role.status], { weight: "medium", wrap: true, color: ink[tone] }),
       ]),
-      ui.text(`Needs: ${requirement(role.expected)}`, PART),
+      ui.text(`${policy ? e.target?.preset : "Needs"}: ${requirement(role.expected)}`, PART),
       ui.text(`Bound: ${observed}`, PART),
+      need && ui.text(`Active ${active}: ${requirement(need)} · ${comparison}`, PART),
     ]);
   });
+}
+
+function teamDecision(ui: UiLibrary, e: StatusEvidence, settled: boolean): UiNode[] {
+  const { team, apply } = e;
+  if (!team) return [ui.text("Not verified: no rule or authorization was reported.", NOTE)];
+  const { rule, task, authorized, unknown } = team;
+  const recommendation = rule?.preset ?? e.target?.preset;
+  const winner = rule ? `Winning rule: ${rule.id} · ${rule.action}`
+    : e.target?.reason === "fallback" ? "Fallback · all enabled rules were false" : "No winning rule";
+  const eligibility = apply.eligible === false
+    ? `Not eligible · ${apply.reason === "invalid" ? "Invalid reading" : blockText[apply.reason]}`
+    : settled ? "Eligible at last check" : "Not confirmed";
+  return [
+    ui.text(recommendation ?? "No recommendation", VALUE),
+    ui.text(winner, { wrap: true }),
+    ui.text(`Ordinary task: ${{ normal: "Present", none: "None", unknown: "Unknown" }[task]}`, PART),
+    ...unknown.map(item => ui.text(`Unknown rule: ${item.ruleId} · Nodes: ${item.nodeIds.join(", ")}`, PART)),
+    ui.text(`Policy authorization: ${authorized ? "Yes" : "No"}`, { wrap: true }),
+    ui.text(`Apply once: ${eligibility}`, PART),
+  ];
 }
 
 function modelLines(ui: UiLibrary, model: NativeModel | null): UiNode[] {
@@ -415,14 +473,20 @@ function modelLines(ui: UiLibrary, model: NativeModel | null): UiNode[] {
 
 function facts(ui: UiLibrary, e: StatusEvidence, policy: Policy | null, read: Reading): UiNode[] {
   const unread = () => ui.text("Not checked for this reading.", VALUE);
+  const team = policy?.version === 3 ? policy : undefined;
+  const binding = fact(ui, "binding", team ? "This session’s active Slim binding" : "Slim binding for future children",
+    read.checked ? bindingLines(ui, e, policy) : [unread()]);
   return [
     ui.text(read.text, { role: "status", weight: "semibold", color: ink[read.tone], wrap: true }),
     // Stale or unsettled, the facts below are what was read, not what holds now.
     ...(read.caveat ? [ui.text(read.caveat, { role: "status", color: ink.warning, wrap: true })] : []),
     fact(ui, "session", "Session", [ui.text(e.session ? sessionText[e.session] : "Not read", VALUE)]),
-    fact(ui, "target", "Policy selects", read.checked ? targetLines(ui, e) : [unread()]),
-    fact(ui, "binding", "Slim binding for future children", read.checked ? bindingLines(ui, e, policy) : [unread()]),
-    fact(ui, "roles", "Critical roles", read.checked ? roleLines(ui, e, !read.caveat) : [unread()]),
+    ...(team ? [
+      binding,
+      fact(ui, "target", "Policy recommendation", read.checked ? teamDecision(ui, e, !read.caveat) : [unread()]),
+    ] : [fact(ui, "target", "Policy selects", read.checked ? targetLines(ui, e) : [unread()]), binding]),
+    fact(ui, "roles", team && e.target ? `Critical roles vs ${e.target.preset}` : "Critical roles",
+      read.checked ? roleLines(ui, e, !read.caveat && (!team || read.tone === "success"), team) : [unread()]),
     fact(ui, "model", "This session’s own model", modelLines(ui, e.model)),
     ui.text("A verified result is what Slim reports for future children. Trophilot cannot guarantee which model the host actually starts them with, and no control here changes this session’s own model.", NOTE),
   ];
@@ -430,19 +494,70 @@ function facts(ui: UiLibrary, e: StatusEvidence, policy: Policy | null, read: Re
 
 function decision(ui: UiLibrary, item: Decision, policy: Policy | null): UiNode {
   const auto = overrideMode(item);
-  const mapped = item.preset ? policy?.presets[item.preset]?.slim : undefined;
+  const mapped = policy?.version === 3
+    ? item.preset && item.preset !== "gpt-led" && policy.presets[item.preset].slim
+    : item.preset && (item.preset === "default" || item.preset === "gpt-led") && policy?.presets[item.preset]?.slim;
   return ui.col({ gap: 5, pt: 10 }, [
     ui.text(auto ? `Session override · ${auto}` : resultLabel(item), {
       weight: "semibold", wrap: true,
       color: item.result === "failed" ? ink.danger : ink.neutral,
     }),
     item.preset && ui.text(mapped ? `${item.preset} → Slim preset ${mapped}` : item.preset, VALUE),
-    !auto && ui.text(reasonText[item.reason], { wrap: true }),
+    !auto && ui.text(item.reason === "fallback" && policy?.version !== 2
+      ? "All enabled rules were false, so the fallback was used." : reasonText[item.reason], { wrap: true }),
     ui.text(timestamp(item.at), TIME),
   ]);
 }
 
+function conditionText(node: TeamCondition): string {
+  const label = `${node.id}: `;
+  const source = "source" in node
+    ? `${node.source.provider} · ${node.source.period === "week" ? "weekly" : "5-hour"}` : "";
+  switch (node.type) {
+    case "all":
+    case "any":
+      return `${label}${node.type === "all" ? "All" : "Any"} (${node.children.map(conditionText).join("; ")})`;
+    case "not": return `${label}Not (${conditionText(node.child)})`;
+    case "weekday": return label + node.days.map(day => ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][day - 1]).join(", ");
+    case "time-range": return `${label}${node.start}–${node.end}`;
+    case "normal-task": return label + (node.value ? "Ordinary task" : "No ordinary task");
+    case "window-state": return `${label}${source} window ${node.value === "inactive-confirmed" ? "confirmed inactive" : node.value}`;
+    case "reset-by": return `${label}${source} resets by ${node.time} today`;
+    case "remaining":
+    case "pacing-surplus": {
+      const threshold = `${{ gt: ">", gte: "≥", lt: "<", lte: "≤" }[node.op]} ${node.value}`;
+      return label + source + (node.type === "remaining"
+        ? ` remaining ${threshold}%` : ` surplus over even spending ${threshold} percentage points`);
+    }
+  }
+}
+
+function inspectTeam(ui: UiLibrary, policy: TeamPolicy): UiNode {
+  return ui.col({ key: "policy", gap: 10, role: "region", label: "Preset policy" }, [
+    ui.text("Policy · Read only", HEADING),
+    ui.text(`Team policy v3 · ${policy.timeZone}`, TITLE),
+    ui.text(`Auto by default: ${policy.auto ? "On" : "Off"}`),
+    ui.text(`Maximum quota age: ${policy.maxAgeMs} ms`, NOTE),
+    ui.text(`Fallback: ${policy.fallback.preset}, only when every enabled rule is false.`, { wrap: true }),
+    ui.text(`Rules (${policy.rules.length})`, TITLE),
+    ui.text("The first enabled match wins. Observe stops without writing. An earlier unknown rule blocks a write even if a later rule matches.", NOTE),
+    ui.text("Time ranges exclude the end. Reset deadlines include the stated minute.", NOTE),
+    ...policy.rules.map(({ id, enabled, when, then }, index) => ui.col({ key: `rule-${index}`, gap: 5, ...CARD }, [
+      ui.text(`${index + 1}. ${id}${enabled ? "" : " · Disabled"}`, NAME),
+      ui.text(then.type === "observe" ? "Observe only" : `Select ${then.preset}`, { wrap: true }),
+      ui.text(conditionText(when), PART),
+    ])),
+    ui.text("Presets (3)", TITLE),
+    ui.text("Each critical role must match both the primary model and the variant.", NOTE),
+    ...teams.map(name => ui.col({ key: `preset-${name}`, gap: 5, ...CARD }, [
+      ui.text(`${name} → Slim preset ${policy.presets[name].slim}`, NAME),
+      ...teamRoles.map(role => ui.text(`${role}: ${requirement(policy.presets[name].roles[role])}`, VALUE)),
+    ])),
+  ]);
+}
+
 function inspect(ui: UiLibrary, policy: Policy): UiNode {
+  if (policy.version === 3) return inspectTeam(ui, policy);
   const defined: [PresetName, Preset][] = [];
   for (const name of presets) {
     const preset = policy.presets[name];
