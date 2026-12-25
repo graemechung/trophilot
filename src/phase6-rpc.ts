@@ -9,7 +9,7 @@ import { createReconciler, proveRoles, type Phase6Options } from "./reconcile";
 import { TransactionFailure } from "./config-transaction";
 import { quotaSources } from "./quota-sources";
 import { buildTeamFacts } from "./team";
-import { ID, phase6Methods, type Phase6RpcMethods, type Reason, type Revisions, type Trigger } from "./phase6-contract";
+import { ID, phase6Methods, type Phase6RpcMethods, type PresetDefinition, type Reason, type Revisions, type Trigger } from "./phase6-contract";
 import type { Policy } from "./presets";
 import { readQuotaSnapshot } from "./quota";
 import { dryRun, requiresQuota } from "./routing";
@@ -37,7 +37,9 @@ export function createPhase6(ctx: Plugin.Context, policy: Policy | undefined, ac
     let disk: ReturnType<typeof service.disk>;
     try { disk = service.disk(revisions); }
     catch (error) {
-      if (["editorRead","backupSnapshot"].includes(name)) throw error;
+      if (["editorRead","backupSnapshot"].includes(name) ||
+          (error instanceof ReadFailure && ["CONFIG_INVALID","EVIDENCE_MISMATCH"].includes(error.code) &&
+           ["panelSnapshot","indicator","dryRun","launchOptions"].includes(name))) throw error;
     }
     const gates = service.gates(disk);
     if (name === "capabilities") return gates;
@@ -121,18 +123,22 @@ export function createPhase6(ctx: Plugin.Context, policy: Policy | undefined, ac
     ]);
     signal.throwIfAborted();
     revisions.tree = reviewedTreeRevision(resolved.revision, bindings[0]);
+    const reloadBlocked = (preset: PresetDefinition) => !!disk && service.reload.blocked(preset, disk.b.revision, bindings[0]);
     const operations = service.handoff.active(root, resolved.ids);
     if (disk) {
       const binding = bindings?.[0];
       const preset = binding?.status === "bound" ? disk.editor.presets.find(p => p.slim === binding.presetName) : undefined;
+      if (preset && binding) service.reload.observe(preset, disk.b.revision, binding);
       proveRoles(resolved, preset, activity);
       for (const node of tree.nodes) {
+        if (!node.root && node.roleProven && node.role && preset && binding)
+          node.roleProven = loadedPreset(binding, preset, { requiredRoles: [node.role] });
         node.pendingOperationID = operations.find(op => op.nodeKey === node.nodeKey)?.operationID ?? null;
         const evidence = activity.evidence(resolved.ids.get(node.nodeKey)!);
         const block = locked.has(tree.rootKey) || locked.has(node.nodeKey) ? "SESSION_LOCKED" :
           node.pendingOperationID ? "OPERATION_CONFLICT" :
           !node.root && !node.roleProven ? "ROLE_UNPROVEN" :
-          !node.root && (!binding || !preset || !loadedPreset(binding, preset)) ? "SLIM_RELOAD_UNCONFIRMED" :
+          !node.root && (!binding || !preset || reloadBlocked(preset)) ? "SLIM_RELOAD_UNCONFIRMED" :
           options.boundary ? null :
           evidence.pending ? "INPUT_PENDING" :
           node.activity === "busy" && evidence.pending === undefined ? "INBOX_UNKNOWN" :
@@ -159,13 +165,13 @@ export function createPhase6(ctx: Plugin.Context, policy: Policy | undefined, ac
       if (!editor) throw new ReadFailure("CONFIG_UNAVAILABLE");
       if (name === "editorRead") return editor;
       const preview = input as Phase6RpcMethods["dryRun"]["input"];
-      return dryRun(editor, tree, preview, at, policy, quota, false, bindings?.[0], catalog?.rows, locked);
+      return dryRun(editor, tree, preview, at, policy, quota, false, bindings?.[0], catalog?.rows, locked, reloadBlocked);
     }
     if (!summary) throw new ReadFailure("HOST_UNSUPPORTED");
     if (stored !== undefined && typeof stored !== "boolean") throw new ReadFailure("CONFIG_INVALID");
     const state = {
       tree, editor, capabilities: gates, quotaRequired, auto: stored ?? editor?.settings.autoDefault ?? false,
-      evaluation: editor ? dryRun(editor, tree, {}, at, policy, quota, false, bindings?.[0], catalog?.rows, locked) : null,
+      evaluation: editor ? dryRun(editor, tree, {}, at, policy, quota, false, bindings?.[0], catalog?.rows, locked, reloadBlocked) : null,
     };
     const info = indicator(state);
     if (disk) {

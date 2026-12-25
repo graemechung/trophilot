@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin";
 import { z } from "zod";
+import type { PresetDefinition } from "./phase6-contract";
 
 /**
  * Slim preset adapter for oh-my-opencode-slim 3.0.9
@@ -77,18 +78,83 @@ export const slimPresetStateSchema = z.object({
 
 export type SlimPresetState = z.infer<typeof slimPresetStateSchema>;
 
-/** The current peer can attest a primary but not a fallback chain. */
-export function loadedPreset(state: SlimPresetState, preset: import("./phase6-contract").PresetDefinition) {
+// Keep provenance server-side. A client draft is never evidence that an
+// apparently partial mapping is the complete on-disk Slim definition.
+const proofs = new WeakMap<PresetDefinition, string[]>();
+export function markHydrated(preset: PresetDefinition) {
+  proofs.set(preset, Object.keys(preset.roles).filter(role => role !== "observer"));
+}
+
+/** Slim 3.0.9 reports runtime primaries, not the configured observer or
+ * fallback tails. A policy may only describe part of the runtime team.
+ * Compare against the pre-save mapping when confirming an edit: a deleted
+ * role must disappear and an edited tail has no readback proof. */
+export function loadedPreset(state: SlimPresetState, preset: PresetDefinition,
+  options: { previous?: PresetDefinition; requiredRoles?: readonly string[] } = {}) {
   const team = state.team;
-  return state.status === "bound" && state.presetName === preset.slim && !!team &&
-    Object.keys(team.agentModels).length === Object.keys(preset.roles).length &&
-    Object.keys(team.agentVariants).every(role => Object.hasOwn(preset.roles, role)) &&
-    Object.keys(team.inheritance).every(role => Object.hasOwn(preset.roles, role)) &&
-    Object.entries(preset.roles).every(([key, { models }]) => {
-      const first = models[0];
-      return models.length === 1 && Object.hasOwn(team.agentModels, key) &&
-        team.agentModels[key] === `${first.providerID}/${first.id}` && team.agentVariants[key] === first.variant;
-    });
+  if (state.status !== "bound" || state.presetName !== preset.slim || !team) return false;
+  const reported = (role: string) => Object.hasOwn(team.agentModels, role);
+  const pinned = proofs.get(preset);
+  const requiredRoles = [...(pinned ?? []), ...(options.requiredRoles ?? [])];
+  if (pinned && Object.keys(team.agentModels).some(role => !Object.hasOwn(preset.roles, role))) return false;
+  if (!Object.keys(team.agentVariants).every(reported) ||
+      requiredRoles.some(role => !reported(role) || !Object.hasOwn(preset.roles, role))) return false;
+  const previous = options.previous?.roles;
+  if (previous && Object.keys(previous).some(role => !Object.hasOwn(preset.roles, role) && reported(role))) return false;
+  for (const [role, { models: [first, ...tail] }] of Object.entries(preset.roles)) {
+    const prior = previous?.[role]?.models;
+    if (previous && JSON.stringify(prior?.slice(1) ?? []) !== JSON.stringify(tail)) return false;
+    if (!reported(role) && role === "observer") {
+      if (previous && JSON.stringify(prior?.[0]) !== JSON.stringify(first)) return false;
+      continue;
+    }
+    if (!reported(role) || team.agentModels[role] !== `${first.providerID}/${first.id}` ||
+        team.agentVariants[role] !== first.variant) return false;
+  }
+  return true;
+}
+
+/** A fresh request loses the pre-edit mapping. Retain only the evidence
+ * still needed for this plugin lifetime, including for save-without-apply
+ * and edits inherited by another preset. A revision alone cannot attest a
+ * fallback tail; require a subsequently changed, reported primary. */
+export function createReloadTracker() {
+  type Pending = { revision: string; removed: string[]; primaries?: Map<string, string> };
+  const pending = new Map<string, Pending>();
+  function committed(before: PresetDefinition[], after: PresetDefinition[], revision: string) {
+    const prior = new Map(before.map(p => [p.slim, p]));
+    const next = new Map<string, Pending>();
+    for (const preset of after) {
+      const old = prior.get(preset.slim);
+      if (!old) continue;
+      const existing = pending.get(preset.slim);
+      const removed = Object.keys(old.roles).filter(role => !Object.hasOwn(preset.roles, role));
+      const changed = Object.entries(preset.roles).some(([role, mapping]) =>
+        JSON.stringify(mapping.models.slice(1)) !== JSON.stringify(old.roles[role]?.models.slice(1) ?? []));
+      const primaries = changed ? new Map(Object.entries(preset.roles).map(([role, mapping]) =>
+        [role, JSON.stringify(mapping.models[0])])) : existing?.primaries;
+      if (existing?.revision === revision) removed.push(...existing.removed);
+      if (removed.length || primaries) next.set(preset.slim, { revision, removed, primaries });
+    }
+    pending.clear();
+    for (const [name, entry] of next) pending.set(name, entry);
+  }
+  function blocked(preset: PresetDefinition, revision: string, state?: SlimPresetState) {
+    const entry = pending.get(preset.slim);
+    if (!entry) return false;
+    const verified = state && loadedPreset(state, preset) && state.team;
+    if (entry.revision === revision && entry.removed.length &&
+        (!verified || entry.removed.some(role => Object.hasOwn(verified.agentModels, role)))) return true;
+    const { primaries } = entry;
+    return !!primaries && (!verified || !Object.keys(verified.agentModels).some(role =>
+      primaries.has(role) && primaries.get(role) !== JSON.stringify(preset.roles[role]?.models[0])));
+  }
+  function observe(preset: PresetDefinition, revision: string, state: SlimPresetState) {
+    if (blocked(preset, revision, state)) return false;
+    if (pending.get(preset.slim)?.revision === revision && loadedPreset(state, preset)) pending.delete(preset.slim);
+    return true;
+  }
+  return { committed, blocked, observe };
 }
 
 /** Upstream RPC inputs are strict objects with non-empty strings. */

@@ -3,7 +3,7 @@ import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { ReadFailure, revision } from "./catalog";
 import { editDocument, jsonDocument, readDocument, type Change } from "./config-document";
-import { editSlim, inspectFile, readSlimConfig, trustedDirectory, type CheckedFile } from "./slim-config";
+import { editSlim, hydrateEditor, inspectFile, readSlimConfig, resolveSlimPresets, trustedDirectory, type CheckedFile } from "./slim-config";
 import type { BackupSnapshot, Revisions } from "./phase6-contract";
 
 export interface ConfigPaths {
@@ -67,7 +67,7 @@ export function configStore({ root, allowedSymlinkRoots = [homedir()] }: ConfigP
     const b = readSlimConfig(slim, allowedSymlinkRoots);
     if (a.target === b.target || b.target === marker || b.target.startsWith(`${backups}/`))
       throw new ReadFailure("UNSAFE_TARGET");
-    return { a, b, editor: readDocument(a.text), recovery: recoveryPending(root) };
+    return { a, b, editor: hydrateEditor(readDocument(a.text), b.presets), recovery: recoveryPending(root) };
   }
   function backup(id: string) {
     if (!/^[a-f0-9]{64}$/.test(id)) throw new ReadFailure("BACKUP_UNAVAILABLE");
@@ -112,7 +112,7 @@ export function configStore({ root, allowedSymlinkRoots = [homedir()] }: ConfigP
         left = prior.a;
         right = prior.b;
       } else {
-        const result = editDocument(a.text, change);
+        const result = editDocument(a.text, change, editor);
         left = result.text;
         const { method, input } = change;
         if (method === "presetSave" || method === "presetDuplicate" || method === "presetDelete") {
@@ -122,6 +122,7 @@ export function configStore({ root, allowedSymlinkRoots = [homedir()] }: ConfigP
         }
       }
       if (Buffer.byteLength(left) > 65536 || Buffer.byteLength(right) > 524288) throw new ReadFailure("CONFIG_INVALID");
+      hydrateEditor(readDocument(left), resolveSlimPresets(right));
       if (!present(backups)) { fs.mkdirSync(backups, { mode: 0o700 }); flush(dir); }
       trustedDirectory(backups);
       if (fs.statSync(backups).mode & 0o077) throw new ReadFailure("UNSAFE_TARGET");

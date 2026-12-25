@@ -12,7 +12,7 @@ import type { EditorDocument, ModelRef, MutationResult, Phase6RpcMethods, Preset
   Revisions, SessionPolicy, TreeNode, Trigger } from "./phase6-contract";
 import { childTarget, dryRun, modelHold, requiresQuota } from "./routing";
 import { bounded, reviewedTreeRevision, sessionTree } from "./session-tree";
-import { applySlimPresetAndConfirm, loadedPreset, readSlimPreset, type SlimPresetState } from "./slim";
+import { applySlimPresetAndConfirm, createReloadTracker, loadedPreset, readSlimPreset, type SlimPresetState } from "./slim";
 import { createHandoff } from "./step-handoff";
 import { readQuotaSnapshot } from "./quota";
 
@@ -46,6 +46,7 @@ export function proveRoles(resolved: Resolved, preset: PresetDefinition | undefi
 export function createReconciler(ctx: Plugin.Context, options: Phase6Options, index: ReturnType<typeof createActivity>,
   history: ReturnType<typeof createHistory>, now: () => number, lifetime: AbortSignal) {
   const store = options.config && configStore(options.config);
+  const reload = createReloadTracker();
   const journal = operationJournal(ctx.storage);
   const handoff = createHandoff(options.boundary ?? cooperativeBoundary(ctx, index), journal);
   let creating = 0;
@@ -104,8 +105,8 @@ export function createReconciler(ctx: Plugin.Context, options: Phase6Options, in
     if (latest.recovery || latest.a.revision !== snapshot.a.revision || latest.b.revision !== snapshot.b.revision)
       fail("REVISION_CONFLICT");
   }
-  async function bind(root: string, preset: PresetDefinition, signal: AbortSignal, routed = root,
-    checkBinding?: (before: SlimPresetState) => void) {
+  async function bind(root: string, preset: PresetDefinition, snapshot: Disk, signal: AbortSignal, routed = root,
+    checkBinding?: (before: SlimPresetState) => void, previous?: PresetDefinition) {
     const receipt = await applySlimPresetAndConfirm(ctx, { sessionID: root, presetName: preset.slim, signal },
       (step, send, before) => exclusive(root, "policy", async () => {
         await bounded(unlocked(root, routed), step);
@@ -114,7 +115,10 @@ export function createReconciler(ctx: Plugin.Context, options: Phase6Options, in
         return bounded(send(), step);
       }));
     if (!receipt.ok) fail("SLIM_UNAVAILABLE");
-    if (!receipt.observed || !loadedPreset(receipt.observed, preset)) fail("SLIM_RELOAD_UNCONFIRMED");
+    checkDisk(snapshot);
+    if (!receipt.observed || !loadedPreset(receipt.observed, preset, { previous }) ||
+        !reload.observe(preset, snapshot.b.revision, receipt.observed)) return fail("SLIM_RELOAD_UNCONFIRMED");
+    return receipt.observed;
   }
   async function switchNode(tree: Resolved, node: TreeNode, snapshot: Disk, target: ModelRef, id: string,
     digest: string, trigger: Trigger, preset?: PresetDefinition, signal?: AbortSignal) {
@@ -149,7 +153,9 @@ export function createReconciler(ctx: Plugin.Context, options: Phase6Options, in
         const latest = current.tree.nodes.find(n => n.current)!;
         if (!node.root) {
           const read = await readSlimPreset(ctx, { sessionID: root, signal });
-          if (!preset || !read.ok || !loadedPreset(read.state, preset)) return fail("ROLE_UNPROVEN");
+          if (!preset || !node.role || !read.ok || !loadedPreset(read.state, preset, { requiredRoles: [node.role] }))
+            return fail("ROLE_UNPROVEN");
+          if (reload.blocked(preset, snapshot.b.revision, read.state)) return fail("SLIM_RELOAD_UNCONFIRMED");
           proveRoles(current, preset, index);
           if (!latest.roleProven || latest.role !== node.role ||
             current.ids.get(latest.parentKey!) !== tree.ids.get(node.parentKey!)) fail("ROLE_UNPROVEN");
@@ -241,7 +247,7 @@ export function createReconciler(ctx: Plugin.Context, options: Phase6Options, in
         if (config) {
           const change = { method, input } as Change | { method: "backupRestore"; input: { backupID: string } };
           if (change.method !== "backupRestore" && catalog) {
-            const next = editDocument(value.a.text, change).doc;
+            const next = editDocument(value.a.text, change, value.editor).doc;
             available(next.presets.flatMap(models));
             const rule = next.orchestrator;
             if (rule) available([...rule.rules.flatMap(r => r.then.type === "select" ? [r.then.model] : []),
@@ -252,6 +258,7 @@ export function createReconciler(ctx: Plugin.Context, options: Phase6Options, in
           effect("none");
           value = store.commit(expected, change);
           effect("committed");
+          reload.committed(priorPresets, value.editor.presets, value.b.revision);
           disk(revisions);
           result.persistence = "committed";
           if (!("preset" in input) || input.applyNow === false) return ack(result);
@@ -273,7 +280,7 @@ export function createReconciler(ctx: Plugin.Context, options: Phase6Options, in
               // Bind before installing the requested initial lock. Never
               // overwrite a lock independently committed during launch.
               await intent("binding");
-              await bind(session, preset, signal);
+              await bind(session, preset, value, signal);
               await exclusive(session, "policy", async () => {
                 await unlocked(session, session);
                 await intent("policy");
@@ -308,28 +315,31 @@ export function createReconciler(ctx: Plugin.Context, options: Phase6Options, in
           tree.tree.nodes[0].binding = { status: reviewed.status, presetName: reviewed.presetName };
           proveRoles(tree, reviewed.status === "bound" ? editor.presets.find(p => p.slim === reviewed.presetName) : undefined, index);
           const decision = dryRun(editor, tree.tree, {}, now(), undefined, evidence?.ok ? evidence : undefined,
-            false, reviewed, catalog?.rows);
+            false, reviewed, catalog?.rows, undefined, p => reload.blocked(p, value.b.revision, reviewed));
           if (!decision.authorized && decision.reason !== "UNCHANGED") return fail(decision.reason ?? "NO_TARGET");
           name = decision.targetPreset;
         }
         const preset = editor.presets.find(p => p.name === name);
         if (!preset) return fail("NO_TARGET");
         available(models(preset));
+        let confirmed: SlimPresetState;
+        const source = reviewed?.status === "bound" ? priorPresets.find(p => p.slim === reviewed.presetName) : undefined;
         try {
           await unlocked(root, sessionID);
           if ((await verified(sessionID, root, signal)).revision !== tree.revision) fail("TREE_CHANGED");
           await intent("binding");
-          await bind(root, preset, signal, sessionID, before => {
+          const previous = "preset" in input ? priorPresets.find(p => p.name === (input.previousName ?? input.preset.name)) : undefined;
+          confirmed = await bind(root, preset, value, signal, sessionID, before => {
             // A save may already have reloaded the exact new mapping. It
             // must never change the reviewed source of launch evidence.
             const reloaded = method === "presetSave" && reviewed?.status === "bound" &&
-              reviewed.presetName === preset.slim && loadedPreset(before, preset);
+              reviewed.presetName === preset.slim && loadedPreset(before, preset, { previous });
             if (!reloaded && reviewedTreeRevision(tree.revision, before) !== expected.tree) fail("TREE_CHANGED");
-          });
-          const outcome = reviewed && loadedPreset(reviewed, preset) ? "unchanged" : "applied";
+          }, previous);
+          const outcome = reviewed && loadedPreset(reviewed, preset, { previous }) ? "unchanged" : "applied";
           // Use the same pre-bind policy as preview, including when the
           // save just added a role to the currently selected preset.
-          proveRoles(tree, reviewed?.status === "bound" ? priorPresets.find(p => p.slim === reviewed.presetName) : undefined, index);
+          proveRoles(tree, source, index);
           result.outcomes.push({ nodeKey: tree.tree.rootKey, result: outcome, reason: null, operationID: id });
           if (editor.settings.historyEnabled) history.append(root, { kind: "preset", trigger: "manual", at: now(),
             nodeKey: tree.tree.rootKey, role: null, operationID: id, ruleID: null, from: null, to: null,
@@ -346,7 +356,9 @@ export function createReconciler(ctx: Plugin.Context, options: Phase6Options, in
           try {
             signal.throwIfAborted();
             const model = childTarget(node, preset);
-            if (!model) throw new ReadFailure("ROLE_UNPROVEN");
+            if (!model || !node.role || !source || !reviewed ||
+                !loadedPreset(reviewed, source, { requiredRoles: [node.role] }) ||
+                !loadedPreset(confirmed, preset, { requiredRoles: [node.role] })) throw new ReadFailure("ROLE_UNPROVEN");
             const op = await switchNode(tree, node, value, model, opID, revision([digest, nodeKey]), "manual", preset, signal);
             const status = op.phase === "adopted" ? "applied" : op.reason === "UNCHANGED" ? "unchanged" :
               op.phase === "uncertain" ? "uncertain" : op.reason ? "blocked" : "pending";
@@ -384,5 +396,5 @@ export function createReconciler(ctx: Plugin.Context, options: Phase6Options, in
         revision([session, plan.targetModel, trigger]), trigger, undefined, signal);
     });
   }
-  return { disk, gates, store, mutate, automatic, handoff, policy };
+  return { disk, gates, store, mutate, automatic, handoff, policy, reload };
 }

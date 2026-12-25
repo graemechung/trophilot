@@ -98,7 +98,7 @@ export function legacyProjection(text: string) {
 type EditName = "presetSave" | "presetDelete" | "presetDuplicate" | "rulesSave" | "orchestratorSave" | "settingsSave";
 export type Change = { [K in EditName]: { method: K; input: Phase6RpcMethods[K]["input"] } }[EditName];
 
-export function editDocument(text: string, change: Change) {
+export function editDocument(text: string, change: Change, hydrated?: EditorDocument) {
   const doc = readDocument(text);
   if (doc.diskVersion === 2) throw new ReadFailure("MIGRATION_REQUIRED");
   const { method, input } = change;
@@ -112,7 +112,7 @@ export function editDocument(text: string, change: Change) {
     if (!find(input.name)) throw new ReadFailure("NO_TARGET");
     doc.presets = doc.presets.filter(p => p.name !== input.name);
   } else if (method === "presetDuplicate") {
-    const source = find(input.sourceName);
+    const source = (hydrated ?? doc).presets.find(p => p.name === input.sourceName);
     if (!source) throw new ReadFailure("NO_TARGET");
     doc.presets.push({ ...source, name: input.newName, slim: input.newName, referencedByRules: [] });
   } else if (method === "rulesSave") doc.team = input.value;

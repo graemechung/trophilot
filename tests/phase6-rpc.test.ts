@@ -4,6 +4,9 @@ import { setupControls, trophilotRpc } from "../src/controls";
 import { phase6Methods, type Phase6RpcMethods } from "../src/phase6-contract";
 import { configSchema, teamConfigSchema, type Policy } from "../src/presets";
 import { createPhase6 } from "../src/phase6-rpc";
+import { loadedPreset, type SlimPresetState } from "../src/slim";
+import { editSlim, readSlimPresets } from "../src/slim-config";
+import type { PresetDefinition } from "../src/phase6-contract";
 import * as fs from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -17,6 +20,141 @@ const policy = configSchema.parse({
 const scope = { sessionID: "child", requestID: "req" };
 const global = { requestID: "req" };
 const call = { signal: new AbortController().signal };
+test("Slim 3.0.9: hydrate inherited v3/v4 teams, verify runtime primaries, hold unobservable changes", async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(),"trophilot-slim309-")));
+  const path = join(root,"opencode","oh-my-opencode-slim.json"), target = join(root,"target");
+  const names = ["default","zhipu","opencode-go"];
+  const proofs = ["deep","designer","fixer"];
+  const runtime = ["orchestrator","explorer","oracle",...proofs,"ultrabrain","desktop","coordinator"];
+  const primary = (name:string) => ({id:`p/${name}`,variant:"fast"});
+  const agents = (name:string) => Object.fromEntries(proofs.map(role =>
+    [role,{model:[primary(name),{id:"p/spare"}],mcps:["docs"]}]));
+  const base = { ...Object.fromEntries(runtime.map(role => [role,{model:[{id:"p/default"}]}])),
+    ...agents("default"), observer:{model:"p/spare",mcps:[]} };
+  const slim = {other:true,presets:{default:base,zhipu:{extends:"default",agents:agents("zhipu")},
+    "opencode-go":{extends:"default",agents:agents("opencode-go")}}};
+  const policy = teamConfigSchema.parse({version:3,timeZone:"Asia/Shanghai",rules:[],
+    fallback:{type:"select",preset:"default"},presets:Object.fromEntries(names.map(slim =>
+      [slim,{slim,roles:Object.fromEntries(proofs.map(role => [role,{model:`p/${slim}`,variant:"fast"}]))}]))});
+  const team = {agentModels:Object.fromEntries(runtime.map(r=>[r,"p/default"])),
+    agentVariants:Object.fromEntries(proofs.map(r=>[r,"fast"])),inheritance:{}};
+  const read = async ({sessionID}:{sessionID:string}):Promise<SlimPresetState> =>
+    ({sessionID,status:"bound",presetName:"default",affects:"future-children-only",team});
+  let agent = "deep";
+  const switched:string[] = [];
+  const session = (id:string) => ({id,projectID:"p",time:{},location:{directory:root},
+    ...(id === "child" ? {parentID:"root",agent} : {})});
+  const db = new Map<string,unknown>();
+  const ctx = {
+    storage:{get:async (k:string)=>db.get(k),set:async (k:string,v:unknown)=>{db.set(k,v);}},
+    rpc:()=>({read,apply:read}),
+    session:{get:async ({sessionID}:{sessionID:string})=>session(sessionID),
+      list:async ({parentID}:{parentID:string})=>({data:parentID==="root"?[session("child")]:[],cursor:{}})},
+    model:{list:async ()=>({data:[...names,"spare"].map(id=>({providerID:"p",id,enabled:true,variants:[{id:"fast"}]}))})},
+    provider:{list:async ()=>({data:[]})},
+  } as unknown as Plugin.Context;
+  const service = createPhase6(ctx,policy,()=>true,Date.now,{config:{root,allowedSymlinkRoots:[root]},
+    boundary:{
+      observe:async () => ({activity:"idle",tools:0,pending:0,generation:"g",model:null}),
+      switchAtBoundary:async id => { switched.push(id); },
+      continue:async () => {},
+    }});
+  const api = service.handlers as unknown as Handlers;
+  const retry = (expected:unknown) => api.presetApply({...scope,expected,operationID:crypto.randomUUID(),
+    name:"default",target:{kind:"root"}},call);
+  async function verifyHeld() {
+    const refreshed = await api.panelSnapshot(scope,call);
+    expect(refreshed.data.summary.hold).toBe("SLIM_RELOAD_UNCONFIRMED");
+    expect(refreshed.data.evaluation.authorized).toBeFalse();
+    expect(await api.dryRun(scope,call)).toMatchObject({ok:true,data:{authorized:false,reason:"SLIM_RELOAD_UNCONFIRMED"}});
+    expect(await retry(refreshed.revisions)).toMatchObject({ok:true,data:{reconciliation:"blocked",
+      outcomes:[{reason:"SLIM_RELOAD_UNCONFIRMED"}]}});
+    expect(switched).toEqual([]);
+  }
+  try {
+    for (const dir of ["opencode","trophilot"]) fs.mkdirSync(join(root,dir));
+    fs.writeFileSync(join(root,"trophilot","trophilot.jsonc"),JSON.stringify(policy));
+    fs.writeFileSync(target,JSON.stringify(slim));
+    fs.symlinkSync(target,path);
+    service.activity.observe("child","idle");
+    const panel = await api.panelSnapshot(scope,call);
+    expect(panel).toMatchObject({ok:true,data:{summary:{hold:null},evaluation:{authorized:true}}});
+    const presets:PresetDefinition[] = panel.data.editor.presets;
+    for (const p of presets) {
+      expect(Object.keys(p.roles).sort()).toEqual([...runtime,"observer"].sort());
+      expect(p.roles.deep.models).toEqual([{providerID:"p",id:p.slim,variant:"fast"},{providerID:"p",id:"spare"}]);
+    }
+    const preset = presets.find(p=>p.name==="default")!;
+    const peer = await read({sessionID:"root"});
+    expect(loadedPreset(peer,{...preset,roles:{deep:preset.roles.deep}})).toBeTrue();
+    delete team.agentModels.deep;
+    expect(loadedPreset(peer,preset)).toBeFalse();
+    team.agentModels.deep="p/default";
+    team.agentVariants.oracle="unexpected";
+    expect(loadedPreset(peer,preset)).toBeFalse();
+    delete team.agentVariants.oracle;
+    const derived = presets.find(p=>p.name==="zhipu")!;
+    const changed = structuredClone(derived);
+    changed.roles.deep.models.pop();
+    const output = JSON.parse(editSlim(JSON.stringify(slim),derived,changed));
+    expect(output.presets.zhipu).toEqual({extends:"default",agents:{...agents("zhipu"),
+      deep:{model:[primary("zhipu")],mcps:["docs"]}}});
+    expect(output.other).toBeTrue();
+    expect(output.presets.default).toEqual(base);
+    expect(JSON.stringify(output)).not.toContain('"models"');
+    // A configured non-runtime role cannot authorize a child migration.
+    agent = "observer";
+    const omitted = await api.panelSnapshot(scope,call);
+    expect(omitted.data.tree.nodes[1].roleProven).toBeFalse();
+    expect(omitted.data.evaluation.plan[1]).toMatchObject({eligible:false,reason:"ROLE_UNPROVEN"});
+    expect((await api.dryRun(scope,call)).data.plan[1]).toMatchObject({eligible:false,reason:"ROLE_UNPROVEN"});
+    expect((await retry(omitted.revisions)).data.outcomes[1]).toMatchObject({result:"blocked",reason:"ROLE_UNPROVEN"});
+    expect(switched).toEqual([]);
+    agent = "deep";
+    const fallback = structuredClone(preset);
+    fallback.roles.deep.models[1].id="zhipu";
+    const save = await api.presetSave({...scope,expected:panel.revisions,operationID:crypto.randomUUID(),preset:fallback},call);
+    expect(save).toMatchObject({ok:true,data:{persistence:"committed",reconciliation:"blocked",
+      outcomes:[{reason:"SLIM_RELOAD_UNCONFIRMED"}]}});
+    await verifyHeld();
+    expect(readSlimPresets(path,[root]).get("default")!.deep.models).toEqual(fallback.roles.deep.models);
+    const v4 = await api.editorRead(global,call);
+    expect(v4.data.diskVersion).toBe(4);
+    expect(v4.data.presets).toContainEqual(derived);
+    const saved = JSON.parse(fs.readFileSync(target,"utf8"));
+    expect(saved.presets.default.deep).toEqual({model:[primary("default"),{id:"p/zhipu"}],mcps:["docs"]});
+    expect(JSON.stringify(saved)).not.toContain('"models"');
+    // Rewriting identical bytes changes the file revision, not the proof.
+    fs.writeFileSync(target,JSON.stringify(saved));
+    await verifyHeld();
+    const update = structuredClone(fallback);
+    update.roles.deep.models[0].id="opencode-go";
+    const persist = async (preset:PresetDefinition, applyNow:boolean) => api.presetSave({...scope,
+      expected:(await api.panelSnapshot(scope,call)).revisions,operationID:crypto.randomUUID(),preset,applyNow},call);
+    expect((await persist(update,false)).data.persistence).toBe("committed");
+    expect((await api.panelSnapshot(scope,call)).data.evaluation.authorized).toBeFalse();
+    team.agentModels.deep="p/opencode-go";
+    expect((await api.panelSnapshot(scope,call)).data.evaluation.authorized).toBeTrue();
+    // A deleted runtime role still reported by Slim must survive refresh
+    // and a brand new operation ID, even without the save's old mapping.
+    delete update.roles.fixer;
+    expect(await persist(update,true)).toMatchObject({ok:true,data:{persistence:"committed",
+      reconciliation:"blocked",outcomes:[{reason:"SLIM_RELOAD_UNCONFIRMED"}]}});
+    await verifyHeld();
+    delete team.agentModels.fixer;
+    delete team.agentVariants.fixer;
+    expect((await api.panelSnapshot(scope,call)).data.evaluation.authorized).toBeTrue();
+    team.agentModels.fixer="p/default";
+    team.agentVariants.fixer="fast";
+    expect((await api.panelSnapshot(scope,call)).data.summary.hold).toBe("EVIDENCE_MISMATCH");
+    expect((await retry((await api.panelSnapshot(scope,call)).revisions)).data.reconciliation).toBe("blocked");
+    expect(switched).toEqual([]);
+    saved.presets.zhipu.agents.fixer.model[0].variant="slow";
+    fs.writeFileSync(target,JSON.stringify(saved));
+    for (const method of ["panelSnapshot","editorRead","dryRun"])
+      expect(await api[method](scope,call)).toMatchObject({ok:false,error:{code:"EVIDENCE_MISMATCH"}});
+  } finally { service.dispose(); fs.rmSync(root,{recursive:true}); }
+});
 for (const method of ["presetApply","presetSave"] as const) {
   test(`${method}: root lock committed during Slim pre-read prevents dispatch`, () => liveFixture(method));
 }

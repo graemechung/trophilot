@@ -59,7 +59,7 @@ export function modelHold(models: ModelRef[], catalog?: CatalogModel[]): Reason 
  * A client trigger (including "created") is never proof of a pre-execution boundary. */
 export function dryRun(editor: EditorDocument, tree: Tree, input: Preview, at: number,
   policy?: Policy, quota?: QuotaSnapshotSuccess, verifiedNew = false, binding?: SlimPresetState,
-  catalog?: CatalogModel[], locked?: ReadonlySet<string>): Evaluation {
+  catalog?: CatalogModel[], locked?: ReadonlySet<string>, reloadBlocked?: (preset: PresetDefinition) => boolean): Evaluation {
   const { draft, draftID, trigger = "manual", target } = input;
   const settings = draft?.kind === "settings" ? draft.value : editor.settings;
   const facts = buildTeamFacts(settings, quota, at, { normalTask: "unknown" });
@@ -80,15 +80,16 @@ export function dryRun(editor: EditorDocument, tree: Tree, input: Preview, at: n
   const bound = preset && root?.binding.status === "bound" && root.binding.presetName === preset.slim;
   // A draft is not what Slim should already be running. Require proof of
   // the saved mapping before treating a same-name edit as a new bind.
-  const saved = manual && editor.presets.find(p => p.name === (draft.previousName ?? preset?.name));
+  const saved = editor.presets.find(p => p.slim === preset?.slim);
   const baseline = saved && saved.slim === preset?.slim ? saved : preset;
   const evidence = binding?.sessionID === tree.rootSessionID && binding;
+  const source = evidence && editor.presets.find(p => p.slim === evidence.presetName);
   const mismatch = bound && baseline && (!evidence || !loadedPreset(evidence, baseline));
   const hold: Reason | null = !nodes.length ? "TREE_CHANGED" : !tree.complete ? "TREE_INCOMPLETE" :
     !quota?.ok && requiresQuota(policy, draft, editor) ? "QUOTA_UNAVAILABLE" :
     !manual && decision?.reason ? decision.reason : !manual && legacy && !legacy.preset ? "QUOTA_UNAVAILABLE" :
     !preset && !targetModel ? "NO_TARGET" : modelHold(effectiveModels(draft, preset, targetModel), catalog) ??
-      (mismatch ? "EVIDENCE_MISMATCH" : null);
+      (baseline && reloadBlocked?.(baseline) ? "SLIM_RELOAD_UNCONFIRMED" : mismatch ? "EVIDENCE_MISMATCH" : null);
   const plan = nodes.map((node): NodePlan => {
     const { nodeKey, role, activity, model: current } = node;
     const model = targetModel ?? (!node.root && role ? preset?.roles[role]?.models[0] : null) ?? null;
@@ -102,7 +103,9 @@ export function dryRun(editor: EditorDocument, tree: Tree, input: Preview, at: n
       if (bound && baseline && sameMapping(baseline, preset)) return entry("none", "UNCHANGED");
       return entry("bind", null);
     }
-    if (!node.root && (!node.roleProven || (preset && !childTarget(node, preset)))) return entry("none", "ROLE_UNPROVEN");
+    if (!node.root && (!node.roleProven || !role || !source || !evidence ||
+        !loadedPreset(evidence, source, { requiredRoles: [role] }) || (preset && !childTarget(node, preset))))
+      return entry("none", "ROLE_UNPROVEN");
     if (!model) return entry("none", "NO_TARGET");
     if (current?.id === model.id && current.providerID === model.providerID && current.variant === model.variant)
       return entry("none", "UNCHANGED");

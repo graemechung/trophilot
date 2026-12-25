@@ -342,10 +342,17 @@ writes. Saving version 3 backs it up and upgrades to version 4, containing
 `presets`, `team`, `orchestrator` and `settings`. Legacy controls retain
 their setup snapshot; reload after changes to refresh a representable
 legacy policy. JSONC edits preserve unrelated fields and comments outside
-replaced values. Slim role chains contain up to eight ordered models;
-the primary is written to `model` and optional `variant`. Slim's binding
-is for future children only. Unverified reloads (including chains that
-the peer cannot attest) hold migration with `SLIM_RELOAD_UNCONFIRMED`.
+replaced values. The editor resolves Slim 3.0.9 flat presets and inherited
+`extends`/`agents` overrides, checking pinned primaries against Slim. A role's
+`model` is a string with optional sibling `variant` or an ordered array of
+up to eight `{ id, variant? }` entries. Slim's binding is for future children
+only. Its readback reports runtime primaries, not fallback chains or the
+configuration-only `observer`. Existing chains do not block primary checks.
+A save that changes a fallback tail or leaves a removed role in readback
+holds migration with `SLIM_RELOAD_UNCONFIRMED`. During this plugin lifetime,
+refreshing or reapplying cannot clear an unattested fallback edit: a later
+primary change must be confirmed. A child migration also requires positive
+readback of that specific role, even for a configured `observer`.
 
 Both files must already exist. The Slim path is
 `$XDG_CONFIG_HOME/opencode/oh-my-opencode-slim.json` (default config
