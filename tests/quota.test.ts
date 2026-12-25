@@ -719,6 +719,56 @@ describe("provider freshness", () => {
 });
 
 describe("row freshness and partial results", () => {
+  test("an entirely dropped duplicate keeps its diagnostics but cannot claim row scope", async () => {
+    const duplicate = makeProvider("anthropic", { rows: [makeRow({ expiresAtMs: NOW })] });
+    const { ctx } = makeContext(async () => ({
+      snapshot: makeSnapshot({ providers: [makeProvider(), duplicate] }),
+    }));
+    const result = await readQuotaSnapshot(ctx, { now: () => NOW });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.providers).toHaveLength(1);
+    expect(result.exclusions).toStrictEqual([{
+      providerId: "anthropic",
+      reasons: [`row anthropic.weekly: expiresAtMs ${NOW} has passed`],
+    }]);
+    expect(result.exclusions[0]).not.toHaveProperty("droppedRows");
+  });
+
+  test("provider-level failures omit droppedRows entirely", async () => {
+    for (const overrides of [
+      { okAtMs: undefined }, { okAtMs: NOW + 1 }, { okAtMs: NOW - 60_001 },
+      { error: { code: "timeout" } }, { rows: [] },
+    ]) {
+      const { ctx } = makeContext(async () => ({
+        snapshot: makeSnapshot({ providers: [makeProvider("anthropic", overrides)] }),
+      }));
+      const failure = failureOf(await readQuotaSnapshot(ctx, { now: () => NOW, maxAgeMs: 60_000 }));
+      expect(failure.exclusions).toHaveLength(1);
+      expect(failure.exclusions![0]).not.toHaveProperty("droppedRows");
+    }
+  });
+
+  test("all dropped rows retain only supplied identity, one per reason, without account diagnostics", async () => {
+    const account = "private-account-42";
+    const rows = [
+      makeRow({ account, expiresAtMs: NOW, observedAtMs: NOW - 70_000 }),
+      makeRow({ id: "anthropic.five_hour", type: "usage", window: undefined, expiresAtMs: NOW }),
+    ];
+    const { ctx } = makeContext(async () => ({
+      snapshot: makeSnapshot({ providers: [makeProvider("anthropic", { rows })] }),
+    }));
+    const failure = failureOf(await readQuotaSnapshot(ctx, { now: () => NOW, maxAgeMs: 60_000 }));
+    const exclusion = failure.exclusions?.[0];
+    expect(exclusion?.reasons).toHaveLength(2);
+    expect(exclusion?.droppedRows).toStrictEqual([
+      { id: "anthropic.weekly", account, window: "week", type: "quota" },
+      { id: "anthropic.five_hour", type: "usage" },
+    ]);
+    expect(JSON.stringify(exclusion?.reasons)).not.toContain(account);
+    expect(failure.message).not.toContain(account);
+  });
+
   test("stale rows are filtered out while fresh rows of the provider succeed", async () => {
     const { ctx } = makeContext(async () => ({
       snapshot: makeSnapshot({
@@ -743,6 +793,9 @@ describe("row freshness and partial results", () => {
         "anthropic.fresh",
       ]);
       expect(result.exclusions).toHaveLength(1);
+      expect(result.exclusions[0]?.droppedRows).toStrictEqual([
+        { id: "anthropic.stale", type: "quota", window: "week" },
+      ]);
       expect(result.exclusions[0]?.reasons.join(" ")).toContain("anthropic.stale");
       expect(result.exclusions[0]?.reasons.join(" ")).toContain(
         "observedAtMs age 70000ms",

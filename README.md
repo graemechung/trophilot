@@ -149,12 +149,26 @@ evaluator; the adapter never infers it. A fresh row without a reset can
 establish an unknown window state. Missing or expired rows cannot.
 
 Quota conditions use the exact provider and period in a fresh, validated
-snapshot. Duplicate or excluded providers cannot prove a condition. Use the
-whole eligible row with least remaining percentage, breaking ties by row ID.
-An invalid percentage or a matching candidate losing freshness during
-revalidation invalidates the period, even if another row survives. Pacing additionally
-requires agreement on the window dates and uses the provider start or,
-when absent, the reset minus exactly five hours or seven days.
+snapshot. Duplicate providers, provider-level failures, ambiguous exclusions
+or mixed labelled and unlabelled candidates make the provider unknown.
+Unlabelled rows otherwise form one account. In `@slkiser/opencode-quota@6.6.0`,
+windows for which upstream reports no quota have no row. A reported zero
+usage can still produce a row. Only accounts reporting a period count for it.
+Structured row exclusions distinguish dropped or expired candidates from
+missing rows: a drop, invalid percentage or loss of freshness makes that
+account unknown for that period, even if another candidate survives.
+
+Within each account and period, use the whole row with least remaining
+percentage, breaking ties by row ID. Pacing requires agreement on window
+dates within that account and uses the provider start or, when absent,
+the reset minus exactly five hours or seven days. Accounts can have
+staggered windows. `remaining` and `pacing-surplus` each use the maximum
+known account value. With no known value the result is unknown; if some
+reporting accounts lack a usable value, a comparison must agree at both
+ends of `[best, 100]` to be definite. `window-state` and `reset-by` require
+unanimous true or unanimous false across reporting accounts. Each leaf is
+independent: `all(week >= X, five_hour >= Y)` can use different accounts
+for the two periods.
 
 Disabled rules are skipped. A definite false settles `all`, a definite true
 settles `any`, and `not` preserves unknown. The first true rule wins;

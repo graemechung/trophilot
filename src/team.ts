@@ -111,13 +111,15 @@ interface UsableRecord extends TeamRecord {
   readonly remainingPercent: number;
 }
 
+type PeriodRecord = TeamRecord & { readonly accounts?: readonly TeamRecord[] };
+
 /** Everything one decision reads, built once from one instant. */
 export interface TeamFacts {
   readonly nowMs: number;
   readonly clock: LocalInfo;
   readonly hasNormalTask: boolean | "unknown";
-  /** Keyed by `teamRecordKey`. One record per provider and period, absent evidence included. */
-  readonly records: ReadonlyMap<string, TeamRecord>;
+  /** Multiple reporters have no single representative row; retain anonymous records instead. */
+  readonly records: ReadonlyMap<string, PeriodRecord>;
 }
 
 export const teamRecordKey = ({ provider, period }: TeamSource) => `${provider}|${period}`;
@@ -149,27 +151,43 @@ function isCandidateRow(row: QuotaRow): boolean {
   return row.type === "quota" || row.percentRemaining !== undefined;
 }
 
-/**
- * The whole row that stands for a period: the candidate with the least
- * remaining quota, the smaller id breaking a tie. One candidate with an
- * invalid percent or lost freshness poisons the period. Rechecking a
- * snapshot must never silently shrink its candidate set.
- */
-function selectRow(rows: readonly QuotaRow[], source: TeamSource, nowMs: number, recent: (ms?: number) => boolean) {
-  const candidates = rows.filter((row) =>
-    row.providerId === source.provider && row.window === source.period && isCandidateRow(row));
-  if (candidates.length === 0) return { row: undefined, unusable: false, candidates };
-  if (candidates.some((row) => !usable(row, nowMs, recent) || !validPercent(row.percentRemaining))) {
-    return { row: undefined, unusable: true, candidates };
+interface Report {
+  rows: QuotaRow[];
+  dropped: boolean;
+}
+
+/** Account keys exist only while grouping, never in the resulting facts. */
+function groupReports(snapshot: QuotaSnapshotSuccess, provider: ProviderSnapshot) {
+  const exclusions = snapshot.exclusions.filter((entry) => entry.providerId === provider.providerId);
+  if (exclusions.length > 1) return;
+  const [exclusion] = exclusions;
+  const dropped = exclusion?.droppedRows;
+  if (exclusion && (!Array.isArray(dropped) || !dropped.length ||
+      dropped.length !== exclusion.reasons.length ||
+      !dropped.every((row) => row.id.startsWith(`${provider.providerId}.`)))) return;
+
+  const accounts = new Map<string | undefined, Map<TeamPeriod, Report>>();
+  function report(account: string | undefined, period: TeamPeriod): Report {
+    const periods = accounts.get(account) ?? new Map<TeamPeriod, Report>();
+    accounts.set(account, periods);
+    const result = periods.get(period) ?? { rows: [], dropped: false };
+    periods.set(period, result);
+    return result;
   }
-  const valid = candidates.filter(
-    (row): row is QuotaRow & { percentRemaining: number } => validPercent(row.percentRemaining),
-  );
-  const row = valid.reduce((best, current) =>
-    current.percentRemaining < best.percentRemaining ||
-      (current.percentRemaining === best.percentRemaining && current.id < best.id)
-      ? current : best);
-  return { row: row as QuotaRow | undefined, unusable: false, candidates };
+  for (const row of provider.rows) {
+    if (row.providerId === provider.providerId && isCandidateRow(row) &&
+        (row.window === "five_hour" || row.window === "week")) {
+      report(row.account, row.window).rows.push(row);
+    }
+  }
+  for (const row of dropped ?? []) {
+    if (row.type !== "usage" && row.type !== "balance" && row.type !== "status" &&
+        (row.window === "five_hour" || row.window === "week")) {
+      report(row.account, row.window).dropped = true;
+    }
+  }
+  if (accounts.has(undefined) && accounts.size > 1) return;
+  return [...accounts.values()];
 }
 
 function providerFreshness(
@@ -199,8 +217,7 @@ function usable(
 }
 
 /** A window derived from a row: only a fresh row with a reset still ahead has one. */
-function productionWindow(period: TeamPeriod, row: QuotaRow, fresh: boolean, nowMs: number): TeamWindow {
-  if (!fresh) return unknownWindow();
+function productionWindow(period: TeamPeriod, row: QuotaRow, nowMs: number): TeamWindow {
   const { resetsAt } = row;
   const resetMs = instant(resetsAt);
   // No reset ahead is a known unknown window, not missing evidence.
@@ -248,7 +265,7 @@ function pacingWindow(
   return startedAt !== null && endsAt !== null ? { startedAt, resetsAt: endsAt } : null;
 }
 
-/** One window for the whole period: every candidate must name the same dates. */
+/** One window per account and period: every candidate must name the same dates. */
 function aggregatePacing(
   period: TeamPeriod,
   candidates: readonly QuotaRow[],
@@ -280,35 +297,36 @@ function pacingSurplus(record: TeamRecord | undefined, nowMs: number): number | 
   return Number.isFinite(surplus) ? surplus : null;
 }
 
+function absent(source: TeamSource, freshness: Freshness): TeamRecord {
+  return { ...source, freshness, present: false, remainingPercent: null, window: unknownWindow(), pacing: null };
+}
+
 function buildRecord(
   source: TeamSource,
-  provider: ProviderSnapshot | undefined,
-  maxAgeMs: number,
+  report: Report,
   nowMs: number,
   recent: (ms?: number) => boolean,
   explicit: TeamExplicitWindow | undefined,
 ): TeamRecord {
-  const freshness = providerFreshness(provider, nowMs, maxAgeMs);
-  const { row, unusable, candidates } = selectRow(provider?.rows ?? [], source, nowMs, recent);
-  const base = { ...source, freshness };
-  if (explicit) {
-    return {
-      ...base,
-      present: row !== undefined,
-      remainingPercent: row?.percentRemaining ?? null,
-      window: explicitWindow(explicit, nowMs),
-      pacing: null,
-    };
+  // A lost candidate cannot promote another row in the same account.
+  if (report.dropped) return absent(source, "fresh");
+  let best: QuotaRow | undefined;
+  let minimum = Infinity;
+  for (const row of report.rows) {
+    if (!usable(row, nowMs, recent) || !validPercent(row.percentRemaining)) return absent(source, "fresh");
+    if (!best || row.percentRemaining < minimum || (row.percentRemaining === minimum && row.id < best.id)) {
+      best = row;
+      minimum = row.percentRemaining;
+    }
   }
-  const present = row !== undefined && !unusable;
+  if (!best) return absent(source, "fresh");
   return {
-    ...base,
-    present,
-    remainingPercent: unusable ? null : row?.percentRemaining ?? null,
-    window: row && present ? productionWindow(source.period, row, freshness === "fresh", nowMs)
-      : unknownWindow(),
-    pacing: row && present && freshness === "fresh" ? aggregatePacing(source.period, candidates, nowMs)
-      : null,
+    ...source,
+    freshness: "fresh",
+    present: true,
+    remainingPercent: minimum,
+    window: explicit ? explicitWindow(explicit, nowMs) : productionWindow(source.period, best, nowMs),
+    pacing: explicit ? null : aggregatePacing(source.period, report.rows, nowMs),
   };
 }
 
@@ -322,24 +340,24 @@ export function buildTeamFacts(
   const { maxAgeMs } = config;
   const recent = (ms: number | undefined): boolean =>
     ms !== undefined && Number.isFinite(ms) && ms >= 0 && ms <= nowMs && nowMs - ms <= maxAgeMs;
-  // As for version 2: a stale snapshot is no evidence, and an excluded
-  // provider has no structured row identity (a duplicate may already have
-  // been dropped), so one surviving match cannot be trusted as the whole set.
   const read = quota?.ok ? quota : undefined;
   const snapshot = read && recent(read.snapshot.generatedAtMs) ? read : undefined;
-  const records = new Map<string, TeamRecord>();
+  const records = new Map<string, PeriodRecord>();
   for (const provider of TEAM_PROVIDERS) {
-    const excluded = snapshot?.exclusions.some((entry) => entry.providerId === provider) === true;
-    const found = snapshot && !excluded
-      ? snapshot.providers.filter((item) => item.providerId === provider)
-      : [];
-    const source = found.length === 1 ? found[0] : undefined;
+    const found = snapshot?.providers.filter((item) => item.providerId === provider) ?? [];
+    const peer = found.length === 1 ? found[0] : undefined;
+    const freshness = providerFreshness(peer, nowMs, maxAgeMs);
+    const groups = snapshot && peer && freshness === "fresh" ? groupReports(snapshot, peer) : undefined;
     for (const period of TEAM_PERIODS) {
-      const explicit = period === "five_hour" ? trigger.windows?.[provider]?.five_hour : undefined;
-      records.set(
-        teamRecordKey({ provider, period }),
-        buildRecord({ provider, period }, source, maxAgeMs, nowMs, recent, explicit),
-      );
+      const source = { provider, period };
+      const explicit = groups?.length === 1 && period === "five_hour" ? trigger.windows?.[provider]?.five_hour : undefined;
+      const accounts: TeamRecord[] = [];
+      for (const group of groups ?? []) {
+        const report = group.get(period);
+        if (report) accounts.push(buildRecord(source, report, nowMs, recent, explicit));
+      }
+      const empty = absent(source, !groups && freshness === "fresh" ? "unknown" : freshness);
+      records.set(teamRecordKey(source), accounts.length > 1 ? { ...empty, accounts } : accounts[0] ?? empty);
     }
   }
   return {
@@ -359,8 +377,25 @@ export function teamNeedsQuota(config: TeamConfig): boolean {
   return config.rules.some((rule) => rule.enabled && needs(rule.when));
 }
 
-const recordOf = (node: { readonly source: TeamSource }, facts: TeamFacts): TeamRecord | undefined =>
-  facts.records.get(teamRecordKey(node.source));
+function reportsOf(source: TeamSource, facts: TeamFacts): readonly TeamRecord[] {
+  const record = facts.records.get(teamRecordKey(source));
+  return record?.accounts ?? (record ? [record] : []);
+}
+
+function compareBest(values: readonly (number | null)[], op: NumericOperator, threshold: number): ThreeValued {
+  let best: number | null = null;
+  for (const value of values) {
+    if (value !== null && (best === null || value > best)) best = value;
+  }
+  if (best === null) return "unknown";
+  // All supported comparisons are monotone; agreement at the bounds suffices.
+  const lower = compare(best, op, threshold);
+  return values.includes(null) && lower !== compare(100, op, threshold) ? "unknown" : lower;
+}
+
+function unanimous(values: readonly ThreeValued[]): ThreeValued {
+  return values.every((value) => value === values[0]) ? values[0] ?? "unknown" : "unknown";
+}
 
 type Results = Map<TeamCondition, ThreeValued>;
 
@@ -411,23 +446,23 @@ function evaluate(node: TeamCondition, facts: TeamFacts, results: Results): Thre
     case "normal-task":
       return facts.hasNormalTask === "unknown" ? "unknown" : facts.hasNormalTask === node.value;
     case "remaining": {
-      const record = recordOf(node, facts);
-      return healthy(record) ? compare(record.remainingPercent, node.op, node.value) : "unknown";
+      const values = reportsOf(node.source, facts).map((record) => healthy(record) ? record.remainingPercent : null);
+      return compareBest(values, node.op, node.value);
     }
     case "pacing-surplus": {
-      const surplus = pacingSurplus(recordOf(node, facts), facts.nowMs);
-      return surplus === null ? "unknown" : compare(surplus, node.op, node.value);
+      const values = reportsOf(node.source, facts).map((record) => pacingSurplus(record, facts.nowMs));
+      return compareBest(values, node.op, node.value);
     }
     case "window-state": {
-      const record = recordOf(node, facts);
-      if (!healthy(record)) return "unknown";
-      const state = record.window.state;
-      // A full window whose state is unknown is a definite fact, not a gap.
-      if (node.value === "unknown") return state === "unknown";
-      return state === "unknown" ? "unknown" : state === node.value;
+      return unanimous(reportsOf(node.source, facts).map((record) => {
+        if (!healthy(record)) return "unknown";
+        const state = record.window.state;
+        if (node.value === "unknown") return state === "unknown";
+        return state === "unknown" ? "unknown" : state === node.value;
+      }));
     }
     case "reset-by":
-      return resetBy(node, recordOf(node, facts), facts);
+      return unanimous(reportsOf(node.source, facts).map((record) => resetBy(node, record, facts)));
   }
 }
 

@@ -354,9 +354,18 @@ export type QuotaFailureReason =
   | "provider_error"
   | "no_data";
 
+export interface QuotaDroppedRow {
+  readonly id: string;
+  readonly account?: string;
+  readonly type: QuotaRowType;
+  readonly window?: QuotaWindowKind;
+}
+
 export interface QuotaProviderExclusion {
   readonly providerId: string;
   readonly reasons: readonly string[];
+  /** Only for row-level exclusions of a unique provider, one entry per reason in order. */
+  readonly droppedRows?: readonly QuotaDroppedRow[];
 }
 
 export interface QuotaSnapshotSuccess {
@@ -466,10 +475,8 @@ function makeFailure(
 
 type FreshnessCategory = "stale" | "future" | "provider_error" | "no_data";
 
-interface ProviderEvaluation {
-  readonly providerId: string;
+interface ProviderEvaluation extends QuotaProviderExclusion {
   readonly usableProvider?: ProviderSnapshot;
-  readonly reasons: readonly string[];
   readonly categories: ReadonlySet<FreshnessCategory>;
 }
 
@@ -522,6 +529,7 @@ function evaluateProvider(
   }
 
   const keptRows: Array<QuotaRow> = [];
+  const droppedRows: QuotaDroppedRow[] = [];
   for (const row of provider.rows) {
     const rowReasons: Array<string> = [];
     const rowCategories: Array<FreshnessCategory> = [];
@@ -568,16 +576,23 @@ function evaluateProvider(
       keptRows.push(row);
     } else {
       reasons.push(`row ${row.id}: ${rowReasons.join("; ")}`);
+      droppedRows.push({
+        id: row.id,
+        type: row.type,
+        ...(row.account !== undefined ? { account: row.account } : {}),
+        ...(row.window !== undefined ? { window: row.window } : {}),
+      });
       for (const category of rowCategories) categories.add(category);
     }
   }
 
   if (keptRows.length === 0) {
-    return { providerId: provider.providerId, reasons, categories };
+    return { providerId: provider.providerId, reasons, categories, droppedRows };
   }
   return {
     providerId: provider.providerId,
     usableProvider: { ...provider, rows: keptRows },
+    droppedRows,
     reasons,
     categories,
   };
@@ -840,6 +855,12 @@ export async function readQuotaSnapshot(
     );
   }
 
+  // Count before filtering: an entirely dropped duplicate would otherwise
+  // look like a row-level exclusion from the surviving provider.
+  const providerCounts = new Map<string, number>();
+  for (const { providerId } of snapshot.providers) {
+    providerCounts.set(providerId, (providerCounts.get(providerId) ?? 0) + 1);
+  }
   const evaluations = snapshot.providers.map((provider) =>
     evaluateProvider(provider, nowMs, maxAgeMs),
   );
@@ -853,6 +874,9 @@ export async function readQuotaSnapshot(
       exclusions.push({
         providerId: evaluation.providerId,
         reasons: evaluation.reasons,
+        ...(evaluation.droppedRows && providerCounts.get(evaluation.providerId) === 1
+          ? { droppedRows: evaluation.droppedRows }
+          : {}),
       });
     }
   }

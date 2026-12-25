@@ -18,7 +18,7 @@ import {
   type TeamPresetName,
   type Policy,
 } from "../src/presets";
-import { QUOTA_RPC_ID, type ProviderSnapshot, type QuotaRow, type QuotaSnapshotSuccess } from "../src/quota";
+import { QUOTA_RPC_ID, readQuotaSnapshot, type ProviderSnapshot, type QuotaRow, type QuotaSnapshotSuccess } from "../src/quota";
 import { createRuntime } from "../src/runtime";
 import { slimSessionPresetRpcID } from "../src/slim";
 import { buildTeamFacts, decideTeam, teamNeedsQuota, teamRecordKey, type TeamProof, type TeamTrigger } from "../src/team";
@@ -507,6 +507,183 @@ test("losing a candidate cannot promote a surviving row or authorize fallback", 
   expect(decideTeam(schedule, now + 1, snapshot, none)).toMatchObject({
     reason: "condition unknown", ruleId: "r1", proof: { authorized: false },
   });
+});
+
+// Observe one leaf through the public decision, distinguishing false from a hold.
+function answer(snapshot: QuotaSnapshotSuccess, when: TeamCondition, now = WED_11, trigger = none) {
+  const result = decideTeam({
+    ...schedule, rules: [{ id: "probe", enabled: true, when, then: { type: "observe" } }],
+  }, now, snapshot, trigger);
+  if (result.reason === "observed") return true;
+  if (result.reason === "fallback") return false;
+  expect(result.reason).toBe("condition unknown");
+  return "unknown";
+}
+
+const numeric = (
+  period: "week" | "five_hour", op: "lt" | "lte" | "gt" | "gte", value: number,
+  type: "remaining" | "pacing-surplus" = "remaining",
+): TeamCondition => ({ id: "check", type, source: { provider: "openai", period }, op, value });
+const fiveReport = (account: string, percent: number, hours = 1) =>
+  row("openai", "five_hour", percent, { account, resetsAt: iso(WED_11 + hours * HOUR) });
+const droppedFive = { id: "openai.five_hour", type: "quota", window: "five_hour" } as const;
+const droppedA = { ...droppedFive, account: "private-A" };
+const scoped = { providerId: "openai", reasons: ["opaque"], droppedRows: [droppedA] };
+const reports = (rows: QuotaRow[], exclusions: QuotaSnapshotSuccess["exclusions"] = []) =>
+  quota(WED_11, [peer(WED_11, "openai", rows)], exclusions);
+
+test("staggered OpenAI windows use independent reporting accounts for each leaf", () => {
+  const snapshot = reports([
+    row("openai", "week", 90, { account: "A", resetsAt: iso(WED_11 + 29.5 * HOUR) }),
+    row("openai", "week", 37, { account: "B", resetsAt: iso(WED_11 + 132 * HOUR) }),
+    fiveReport("B", 8, 46 / 60),
+  ]);
+  for (const [period, remaining, surplus] of [["week", 90, 72.4], ["five_hour", 8, -7.3]] as const) {
+    expect(answer(snapshot, numeric(period, "gte", remaining))).toBe(true);
+    expect(answer(snapshot, numeric(period, "gt", remaining))).toBe(false);
+    expect(answer(snapshot, numeric(period, "gte", surplus - 0.05, "pacing-surplus"))).toBe(true);
+    expect(answer(snapshot, numeric(period, "gt", surplus + 0.05, "pacing-surplus"))).toBe(false);
+  }
+  expect(answer(snapshot, { id: "both", type: "all", children: [
+    { ...numeric("week", "gte", 90), id: "weekly" }, numeric("five_hour", "gte", 8),
+  ] })).toBe(true);
+});
+
+test("a dropped report widens only its period, even with an identical surviving id; labels stay private", () => {
+  for (const extra of [[], [fiveReport("private-A", 95)]]) {
+    const snapshot = reports([
+      ...extra, fiveReport("private-B", 60), row("openai", "week", 50, { account: "private-A" }),
+    ], [scoped]);
+    expect(answer(snapshot, numeric("five_hour", "gte", 60))).toBe(true);
+    expect(answer(snapshot, numeric("five_hour", "gt", 60))).toBe("unknown");
+    expect(answer(snapshot, numeric("five_hour", "lte", 60))).toBe("unknown");
+    expect(answer(snapshot, numeric("five_hour", "gt", 40, "pacing-surplus"))).toBe("unknown");
+    expect(answer(snapshot, numeric("week", "lte", 50))).toBe(true);
+    const facts = buildTeamFacts(schedule, snapshot, WED_11, none);
+    const decision = decideTeam(schedule, WED_11, snapshot, none);
+    expect(JSON.stringify([[...facts.records], decision, decision.proof])).not.toContain("private-");
+  }
+});
+
+test("labelled revalidation preserves a lower bound from the surviving account", () => {
+  const snapshot = reports([{ ...fiveReport("A", 20), expiresAtMs: WED_11 + 1 }, fiveReport("B", 60)]);
+  expect(answer(snapshot, numeric("five_hour", "lte", 20), WED_11 + 1)).toBe(false);
+  expect(answer(snapshot, numeric("five_hour", "lte", 60), WED_11 + 1)).toBe("unknown");
+});
+
+test("raw duplicate providers cannot authorize selection or fallback after quota filtering", async () => {
+  const openai = (...rows: QuotaRow[]) => peer(WED_11, "openai", rows);
+  const a = fiveReport("A", 92);
+  const b = fiveReport("B", 12);
+  const expired = { ...b, expiresAtMs: WED_11 };
+  const fresh = openai(a);
+  const dropped = openai(expired);
+  for (const duplicates of [
+    [fresh, dropped],
+    [dropped, fresh],
+    [fresh, openai({ ...expired, window: "week", id: "openai.week" })],
+    [fresh, openai({ ...expired, type: "usage" })],
+    [fresh, openai(b)],
+    [openai({ ...a, expiresAtMs: WED_11 }), dropped],
+    [openai(a, { ...expired, account: "A" }), dropped],
+  ]) {
+    // Keep a successful snapshot even when both OpenAI entries disappear.
+    const { snapshot } = quota(WED_11, [...duplicates, zhipuAt(WED_11, 80)]);
+    const ctx = { rpc: () => ({ snapshot: async () => ({ snapshot }) }) } as unknown as Pick<Plugin.Context, "rpc">;
+    const result = await readQuotaSnapshot(ctx, { now: () => WED_11 });
+    if (!result.ok) throw Error(result.reason);
+    for (const exclusion of result.exclusions) expect(exclusion).not.toHaveProperty("droppedRows");
+    for (const op of ["gte", "lt"] as const) {
+      const decision = decideTeam({
+        ...schedule,
+        rules: [{
+          id: "probe", enabled: true, when: numeric("five_hour", op, 90),
+          then: { type: "select", preset: "default" },
+        }],
+      }, WED_11, result, none);
+      expect(decision).toMatchObject({
+        reason: "condition unknown", ruleId: "probe", proof: { authorized: false },
+      });
+      expect(decision.preset).toBeUndefined();
+    }
+  }
+});
+
+test("ambiguous exclusions, absent providers and mixed account labels fail closed across periods", () => {
+  const week = row("openai", "week", 80, { account: "B" });
+  const plain = row("openai", "week", 80);
+  const opaque = { providerId: "openai", reasons: ["row openai.five_hour: expired"] };
+  for (const snapshot of [
+    reports([week], [opaque]),
+    reports([week], [{ ...opaque, droppedRows: [] }]),
+    reports([week], [scoped, scoped]),
+    reports([week], [{ ...scoped, reasons: ["one", "two"] }]),
+    reports([week], [{ ...scoped, droppedRows: [{ ...droppedA, id: "other.five_hour" }] }]),
+    reports([week], [{ ...scoped, droppedRows: [droppedFive] }]),
+    reports([plain], [scoped]),
+    reports([plain, fiveReport("A", 40)]),
+    quota(WED_11, [], [scoped]),
+  ]) {
+    expect(answer(snapshot, numeric("week", "gte", 50))).toBe("unknown");
+    expect(answer(snapshot, numeric("five_hour", "gte", 0))).toBe("unknown");
+  }
+});
+
+test("noncandidate drops do not count, even with period-like ids and no account", () => {
+  const snapshot = reports([fiveReport("B", 60)], [{
+    ...scoped, reasons: ["one", "two"], droppedRows: [
+      { ...droppedFive, type: "usage" }, { id: droppedFive.id, type: "quota" },
+    ],
+  }]);
+  expect(answer(snapshot, numeric("five_hour", "lte", 60))).toBe(true);
+});
+
+test("window and reset leaves require unanimity; multi-account overrides are ignored", () => {
+  const source = { provider: "openai", period: "five_hour" } as const;
+  const state = { id: "state", type: "window-state", source, value: "unknown" } as const;
+  const reset = { id: "reset", type: "reset-by", source, time: "13:00" } as const;
+  const early = fiveReport("A", 50);
+  const late = fiveReport("B", 70, 3);
+  const noReset = row("openai", "five_hour", 50, { account: "A" });
+  expect(answer(reports([early, late]), reset)).toBe("unknown");
+  expect(answer(reports([early, fiveReport("B", 70)]), reset)).toBe(true);
+  expect(answer(reports([fiveReport("A", 50, 4), late]), reset)).toBe(false);
+  expect(answer(reports([early, late]), state, WED_11, {
+    normalTask: false, windows: { openai: { five_hour: { state: "unknown" } } },
+  })).toBe(false);
+  expect(answer(reports([noReset, late]), state)).toBe("unknown");
+  expect(answer(reports([noReset, { ...noReset, account: "B" }]), state)).toBe(true);
+  for (const leaf of [state, reset]) expect(answer(reports([late], [scoped]), leaf)).toBe("unknown");
+});
+
+test("best surplus uses its own span; conflicting dates only widen that account's pacing", () => {
+  const rows = [fiveReport("A", 90, 4), fiveReport("B", 60, 1)];
+  const exact = reports(rows);
+  expect(answer(exact, numeric("five_hour", "gte", 40, "pacing-surplus"))).toBe(true);
+  expect(answer(exact, numeric("five_hour", "gt", 40, "pacing-surplus"))).toBe(false);
+  const conflict = reports([...rows, fiveReport("A", 70, 2)]);
+  expect(answer(conflict, numeric("five_hour", "gt", 40, "pacing-surplus"))).toBe("unknown");
+  expect(answer(conflict, numeric("five_hour", "lte", 70))).toBe(true);
+});
+
+test("losing either reporter never flips a comparison; definite bounds survive both completions", () => {
+  for (const type of ["remaining", "pacing-surplus"] as const) {
+    for (const op of ["lt", "lte", "gt", "gte"] as const) {
+      for (const threshold of [0, 20, 40, 60, 80, 100]) {
+        const leaf = numeric("five_hour", op, threshold, type);
+        for (const [fixed, lost] of [[20, 60], [60, 20]] as const) {
+          const known = fiveReport("B", fixed);
+          const partial = answer(reports([known], [scoped]), leaf);
+          const testValue = (value: number) => answer(reports([known, fiveReport("private-A", value)]), leaf);
+          if (partial !== "unknown") {
+            expect(testValue(lost)).toBe(partial);
+            expect(testValue(0)).toBe(partial);
+            expect(testValue(100)).toBe(partial);
+          }
+        }
+      }
+    }
+  }
 });
 
 test("the whole row with the least remaining wins; an exact tie goes to the smaller id", () => {
