@@ -397,11 +397,13 @@ export class WindowController {
     };
   }
   readonly cleanup = new Set<() => void>();
-  constructor(
-    readonly ctx: WindowContext,
-    readonly ui: UiLibrary,
-    private parent?: WindowController,
-  ) {
+  readonly ctx: WindowContext;
+  readonly ui: UiLibrary;
+  private parent?: WindowController;
+  constructor(ctx: WindowContext, ui: UiLibrary, parent?: WindowController) {
+    this.ctx = ctx;
+    this.ui = ui;
+    this.parent = parent;
     this.store = new WindowStore(parent?.store);
     this.fences = parent?.fences ?? new Map();
     this.rpc = new RpcClient(ctx, !!parent);

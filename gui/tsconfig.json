@@ -1,4 +1,4 @@
 {
   "extends": "@opencode/plugin/gui-experimental/tsconfig.json",
-  "compilerOptions": { "allowImportingTsExtensions": true }
+  "compilerOptions": { "allowImportingTsExtensions": true, "erasableSyntaxOnly": true }
 }

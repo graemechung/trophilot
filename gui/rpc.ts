@@ -4,10 +4,12 @@ import type { WindowScope } from "./scope.ts";
 
 export class RpcClient {
   private deadlines = new Set<() => void>();
-  constructor(
-    private ctx: WindowContext,
-    private sessionless = false,
-  ) {}
+  private ctx: WindowContext;
+  private sessionless: boolean;
+  constructor(ctx: WindowContext, sessionless = false) {
+    this.ctx = ctx;
+    this.sessionless = sessionless;
+  }
   id() {
     const value = this.ctx.services.System.RandomId();
     if (!uuid(value)) throw Error("HOST_UNSUPPORTED");

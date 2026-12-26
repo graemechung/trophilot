@@ -43,14 +43,19 @@ export async function sessionTree(
 ): Promise<{ tree: Tree; revision: string; ids: Map<string,string> }> {
   const chain = new Map<string, string | undefined>();
   let id = currentSessionID;
-  let project: string | undefined = ctx.location?.project?.id;
-  let directory: string | undefined = ctx.location?.directory;
+  // OpenCode can rotate project IDs across restarts within the same
+  // workspace. Require valid project metadata but scope by exact directory.
+  const location = ctx.location;
+  let directory: string | undefined = location?.directory;
+  if (location !== undefined && (typeof directory !== "string" || !directory.trim()))
+    throw new ReadFailure("SCOPE_MISMATCH");
   let root: SessionInfo;
   function check(s: SessionInfo) {
     if (!plain(s) || !ID.safeParse(s.id).success || !plain(s.time) || s.time.archived !== undefined ||
       Object.values(s.time).some(value => value !== undefined && !Number.isFinite(value)))
       throw new ReadFailure("INVALID_ANCESTRY");
-    if (!s.projectID || !s.location?.directory || s.projectID !== project || s.location.directory !== directory)
+    if (!ID.safeParse(s.projectID).success || typeof directory !== "string" || !directory.trim() ||
+        s.location?.directory !== directory)
       throw new ReadFailure("SCOPE_MISMATCH");
   }
   while (true) {
@@ -58,8 +63,7 @@ export async function sessionTree(
     const read = await bounded(readSession(ctx.session, id, { signal }), signal);
     if (!read.ok) throw new ReadFailure("SESSION_UNAVAILABLE");
     const s = read.session;
-    project ??= s.projectID;
-    directory ??= s.location?.directory;
+    if (location === undefined && chain.size === 0) directory = s.location?.directory;
     check(s);
     chain.set(id, s.parentID);
     if (s.parentID === undefined) { root = s; break; }
@@ -81,7 +85,7 @@ export async function sessionTree(
       let page;
       try {
         page = await bounded(ctx.session.list({
-          parentID: parent.id, project, directory, archived: false, limit: 50, cursor,
+          parentID: parent.id, directory, archived: false, limit: 50, cursor,
         }, { signal }), signal);
       } catch {
         complete = false;
@@ -109,10 +113,11 @@ export async function sessionTree(
     } while (cursor);
   }
   if (!seen.has(currentSessionID)) throw new ReadFailure(complete ? "TREE_CHANGED" : "TREE_INCOMPLETE");
-  const hash = revision([salt, project, directory, rows, complete]);
+  const ordered = [...rows].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const hash = revision([salt, directory, ordered, complete]);
   // Model changes invalidate expected.tree but not sibling identity. Rune
   // must attest non-current children by key across a multi-node switch.
-  const topology = revision([salt, project, directory, rows.map(({id,parent,role}) => [id,parent,role]), complete]);
+  const topology = revision([salt, directory, ordered.map(({id,parent,role}) => [id,parent,role]), complete]);
   const key = (id: string) => nodeKey(id, topology);
   const nodes = rows.map((s): TreeNode => ({
     nodeKey: key(s.id), parentKey: s.parent ? key(s.parent) : null, current: s.id === currentSessionID,

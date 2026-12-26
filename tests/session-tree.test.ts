@@ -16,7 +16,8 @@ const unknown = () => "unknown" as const;
 test("child route verifies membership across pages and returns stable, scoped keys only", async () => {
   const rows = [row("root"), row("child", "root")];
   const ctx = host(rows, async (input: Record<string, unknown>) => {
-    expect(input).toMatchObject({ project: "project", archived: false, directory: "/offline", limit: 50 });
+    expect(input).toMatchObject({ archived: false, directory: "/offline", limit: 50 });
+    expect(Object.hasOwn(input, "project")).toBeFalse();
     if (input.parentID !== "root") return { data: [], cursor: {} };
     return input.cursor ? { data: [rows[1]], cursor: {} } : { data: [], cursor: { next: "more" } };
   });
@@ -26,11 +27,61 @@ test("child route verifies membership across pages and returns stable, scoped ke
   expect(tree.rootKey).not.toEqual((await sessionTree(host([rows[0]]), "root", unknown)).tree.rootKey);
   expect(JSON.stringify(tree)).not.toContain("private");
 });
-test("cycles, archives, project/directory drift, excessive depth and missing descendants fail closed", async () => {
+function workspace(rows: ReturnType<typeof row>[], list?: Function) {
+  const ctx = host(rows, list);
+  return { ...ctx, location: { directory: "/offline", project: { id: "current" } } as typeof ctx.location };
+}
+test("a present host location cannot borrow a missing or invalid directory from the session", async () => {
+  const ctx = host([row("root")]);
+  let reads = 0;
+  const session = { ...ctx.session, get: async () => { reads++; return row("root"); } };
+  for (const location of [{ project: { id: "local" } }, { directory: null }, { directory: " " }, { directory: 42 }]) {
+    const invalid = { session, location } as unknown as typeof ctx;
+    await expect(sessionTree(invalid, "root", unknown)).rejects.toThrow("SCOPE_MISMATCH");
+  }
+  expect(reads).toBe(0);
+});
+test("rotated project IDs do not exclude same-directory descendants or change tree identity", async () => {
+  const rows = [{...row("root"),projectID:"historic"}, {...row("child","root"),projectID:"rotated"},
+    {...row("peer","root"),projectID:"current"}];
+  const requests: Record<string,unknown>[] = [];
+  const ctx = workspace(rows, async (input: Record<string,unknown>) => {
+    requests.push(input);
+    return {data:rows.filter(r=>r.parentID===input.parentID && (!input.project || input.project===r.projectID)),cursor:{}};
+  });
+  const result = await sessionTree(ctx,"child",unknown);
+  expect(result.tree.complete).toBeTrue();
+  expect(result.tree.rootSessionID).toBe("root");
+  expect(result.ids.get(result.tree.currentKey)).toBe("child");
+  expect(requests).toEqual(["root","child","peer"].map(parentID =>
+    ({parentID,directory:"/offline",archived:false,limit:50,cursor:undefined})));
+  expect(requests.every(input=>!Object.hasOwn(input,"project"))).toBeTrue();
+  const rotated = [...rows].reverse().map(r=>({...r,projectID:"new"}));
+  const again = await sessionTree(workspace(rotated),"root",unknown);
+  expect(again.revision).toBe(result.revision);
+  expect(again.tree.rootKey).toBe(result.tree.rootKey);
+  const elsewhere = await sessionTree(host(rotated.map(r=>({...r,location:{directory:"/other"}}))),"root",unknown);
+  expect(elsewhere.revision).not.toBe(result.revision);
+  expect(elsewhere.tree.rootKey).not.toBe(result.tree.rootKey);
+});
+test("invalid project metadata or directory fails closed on root, ancestor and listed child", async () => {
+  const root = row("root"), middle = row("middle","root"), child = row("child","middle");
+  for (const invalid of [
+    {projectID:undefined}, {projectID:""}, {projectID:" "}, {projectID:42},
+    {location:undefined}, {location:{}}, {location:{directory:""}}, {location:{directory:"/foreign"}},
+  ]) {
+    const bad = (session: ReturnType<typeof row>) => ({...session,...invalid}) as ReturnType<typeof row>;
+    await expect(sessionTree(workspace([bad(root)]),"root",unknown)).rejects.toThrow("SCOPE_MISMATCH");
+    await expect(sessionTree(workspace([root,bad(middle),child]),"child",unknown)).rejects.toThrow("SCOPE_MISMATCH");
+    await expect(sessionTree(workspace([root,bad(middle)]),"root",unknown)).rejects.toThrow("SCOPE_MISMATCH");
+  }
+});
+test("cycles, archives, wrong parents, excessive depth and missing descendants fail closed", async () => {
   const root = row("root"), child = row("child", "root");
   for (const ctx of [
     host([row("child", "child")]), host([child, row("root", "child")]),
-    host([child, { ...root, time: { archived: 0 } }]), host([child, { ...root, projectID: "foreign" }]),
+    host([child, { ...root, time: { archived: 0 } }]),
+    host([child, root], async () => ({ data: [row("child","wrong")], cursor: {} })),
     host([child, { ...root, location: { directory: "/foreign" } }]),
     host([child, root], async () => ({ data: [], cursor: {} })),
     host([row("child", "0"), ...Array.from({ length: 17 }, (_, i) => row(String(i), String(i + 1)))]),

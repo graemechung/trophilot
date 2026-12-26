@@ -99,7 +99,9 @@ export const ownerKey = (s: WindowScope, root?: string) =>
   s.sessionID ? `session:${workspaceKey(s)}:${root ?? s.sessionID}` : `global:${workspaceKey(s)}`;
 export class WindowStore {
   private bundles: Map<string, DraftBundle>;
-  constructor(private parent?: WindowStore) {
+  private parent?: WindowStore;
+  constructor(parent?: WindowStore) {
+    this.parent = parent;
     this.bundles = parent?.bundles ?? new Map();
   }
   private roots = new Map<string, string>();
