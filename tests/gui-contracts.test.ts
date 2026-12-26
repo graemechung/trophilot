@@ -81,6 +81,54 @@ export function operation(operationID: string, phase: Operation["phase"]): Opera
 }
 const scope = { requestID: crypto.randomUUID(), sessionID: "child" };
 const reply = { ...scope, revisions, ok: true as const, data: snapshot() };
+test("closed records fail when symbols exist but cannot be enumerated", () => {
+  const enumerate = Object.getOwnPropertySymbols;
+  const tagged = { ...scope, [Symbol("extra")]: true };
+  try {
+    Object.assign(Object, { getOwnPropertySymbols: undefined });
+    expect(validInput("panelSnapshot", tagged)).toBeFalse();
+    expect(validInput("panelSnapshot", scope)).toBeFalse();
+  } finally {
+    Object.getOwnPropertySymbols = enumerate;
+  }
+  expect(validInput("panelSnapshot", scope)).toBeTrue();
+});
+
+test("Psychoscript reads validate closed records and IANA syntax without Reflect or Intl", () => {
+  const saved = { Reflect: globalThis.Reflect, Intl: globalThis.Intl };
+  const panel = snapshot();
+  const editor = panel.editor!;
+  editor.settings.timeZone = "Asia/Shanghai";
+  const data = { panelSnapshot: panel, indicator: panel.summary, editorRead: editor, capabilities: panel.summary.capabilities };
+  const write = { ...scope, operationID: crypto.randomUUID(), expected: revisions };
+  const settings = (timeZone: string) =>
+    validInput("settingsSave", { ...write, value: { ...editor.settings, timeZone } });
+  const preset = editor.presets[0];
+  try {
+    Object.assign(globalThis, { Reflect: undefined, Intl: undefined });
+    for (const method of ["panelSnapshot", "indicator", "editorRead", "capabilities"] as const) {
+      expect(validInput(method, scope)).toBeTrue();
+      expect(validateReply(method, scope, { ...reply, data: data[method] }).ok).toBeTrue();
+    }
+    for (const key of ["hidden", Symbol("hidden")]) {
+      const extra = (v: object) => Object.defineProperty({ ...v }, key, { value: true, enumerable: typeof key === "symbol" });
+      expect(validInput("panelSnapshot", extra(scope))).toBeFalse();
+      expect(validInput("presetSave", { ...write, preset: { ...preset, roles: extra(preset.roles) } })).toBeFalse();
+      expect(() => validateReply("panelSnapshot", scope, extra(reply))).toThrow();
+    }
+    for (const zone of ["UTC", "GMT", "Asia/Shanghai", "America/Argentina/Buenos_Aires", "Etc/GMT+9"])
+      expect(settings(zone)).toBeTrue();
+    for (const zone of ["", "../etc", "bad zone", "local", "Asia//Shanghai", "A/B/C/D", "A/" + "b".repeat(127)])
+      expect(settings(zone)).toBeFalse();
+    Object.assign(globalThis, { Intl: { DateTimeFormat: class { constructor() { throw new RangeError(); } } } });
+    expect(settings("Asia/Shanghai")).toBeTrue();
+  } finally {
+    Object.assign(globalThis, saved);
+  }
+  expect(settings("Asia/Shanghai")).toBeTrue();
+  expect(settings("Trophilot/None")).toBeFalse();
+});
+
 test("Phase 6 accepts only closed correlated DTOs including deep payloads", () => {
   expect(validateReply("panelSnapshot", scope, reply)).toEqual(reply);
   for (const change of [
@@ -199,7 +247,7 @@ test("reject invalid IDs, settings, collections, pagination and private display 
   const catalog = (m: object) =>
     validateReply("modelCatalog", scope, { ...reply, data: { models: [m], nextCursor: null, complete: true } });
   expect(catalog(row).ok).toBe(true);
-  for (const label of ["a@b.example", "TypeError: test", "at example (line)", "file://example"]) {
+  for (const label of ["a\x00b", "a\x1fb", "a\x7fb", "a\x85b", "a@b.example", "TypeError: test", "at example (line)", "file://example"]) {
     for (const field of ["providerLabel", "name"]) expect(() => catalog({ ...row, [field]: label })).toThrow();
     const quotaSources = [{ provider: "opaque-id", period: "month", label, state: "ready", supported: [] }];
     expect(() => validateReply("editorRead", scope, { ...reply, data: { ...doc, quotaSources } })).toThrow();

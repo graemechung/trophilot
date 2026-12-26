@@ -23,10 +23,16 @@ function record(v: unknown): v is Record<string, unknown> {
     (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null)
   );
 }
+function enumerableStringKeysOnly(v: object): boolean {
+  return (
+    Object.getOwnPropertyNames(v).length === Object.keys(v).length &&
+    (typeof Object.getOwnPropertySymbols === "function" ? Object.getOwnPropertySymbols(v).length === 0 : typeof Symbol !== "function")
+  );
+}
 function shape(required: Fields, optional: Fields = {}): Check {
   return (v) =>
     record(v) &&
-    Reflect.ownKeys(v).length === Object.keys(v).length &&
+    enumerableStringKeysOnly(v) &&
     Object.keys(required).every((k) => own(v, k)) &&
     Object.keys(v).every((k) => (own(required, k) ? required[k](v[k]) : own(optional, k) && optional[k](v[k])));
 }
@@ -60,7 +66,8 @@ const count = int(),
 const label: Check = (v) =>
   typeof v === "string" &&
   v.length <= 256 &&
-  /^[^\p{C}@]+$/u.test(v) &&
+  v.length > 0 &&
+  !/[\x00-\x1f\x7f-\x9f@]/.test(v) &&
   !/(?:Error:|TypeError:|RangeError:|\bat\s+\S+\s*\(|file:\/\/)/i.test(v);
 const cursor: Check = (v) => typeof v === "string" && v.length > 0 && v.length <= 512;
 const modelID: Check = (v) => typeof v === "string" && v.length <= 256 && /^[\w.:+-]+(?:\/[\w.:+-]+)*$/.test(v);
@@ -205,26 +212,35 @@ const preset = shape(
       record(v) &&
       Object.keys(v).length > 0 &&
       Object.keys(v).length <= 32 &&
-      Reflect.ownKeys(v).length === Object.keys(v).length &&
+      enumerableStringKeysOnly(v) &&
       Object.keys(v).every((k) => id(k) && mapping(v[k])),
   },
   { referencedByRules: list(id, 0, 64) },
 );
+// Psychoscript may omit Intl or provide a formatter without IANA data.
+// The backend always validates settings against its full timezone database.
+function acceptsZone(timeZone: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en", { timeZone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+function hasZoneData(): boolean {
+  return typeof Intl !== "undefined" && typeof Intl?.DateTimeFormat === "function" &&
+    acceptsZone("UTC") && acceptsZone("Asia/Shanghai") && !acceptsZone("Trophilot/None");
+}
 const settings = shape({
   autoDefault: bool,
   orchestratorMode: mode,
   handoffCompression: bool,
   handoffTimeoutMs: int(1, 86400000),
   maxAgeMs: int(1, 86400000),
-  timeZone: (v) => {
-    if (typeof v !== "string" || v.length > 128 || !/^[A-Za-z][A-Za-z0-9_+/-]*$/.test(v)) return false;
-    try {
-      new Intl.DateTimeFormat("en", { timeZone: v });
-      return true;
-    } catch {
-      return false;
-    }
-  },
+  timeZone: (v) =>
+    typeof v === "string" && v.length > 0 && v.length <= 128 &&
+    /^(?:UTC|GMT|[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+){1,2})$/.test(v) &&
+    (!hasZoneData() || acceptsZone(v)),
   refreshIntervalMs: int(1, 86400000),
   historyEnabled: bool,
   indicatorEnabled: bool,
